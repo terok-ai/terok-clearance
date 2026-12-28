@@ -548,6 +548,31 @@ async def test_mute_without_an_answer_is_unknown(tmp_path: Path, reply: bytes) -
 
 
 @pytest.mark.asyncio
+async def test_stop_ends_a_mute_call(tmp_path: Path) -> None:
+    """The call that still waits is over, and a later one sends nothing."""
+    asked: list[bytes] = []
+
+    async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        asked.append(await reader.readuntil(b"\0"))
+        await reader.read()
+        writer.close()
+
+    c = ClearanceClient(socket_path=tmp_path / "hub.sock")
+    async with (
+        asyncio.timeout(1),
+        await asyncio.start_unix_server(silent, str(tmp_path / "hub.sock")),
+    ):
+        muting = asyncio.create_task(c.set_mute(CONTAINER_SHORT_ID, True))
+        await eventually(lambda: asked)
+
+        await c.stop()
+
+        assert await muting is None
+        assert await c.mutes() is None
+    assert len(asked) == 1
+
+
+@pytest.mark.asyncio
 async def test_one_shots_need_no_subscription(hub: ClearanceHub) -> None:
     """Mute and read-back each run over their own connection, with no event stream open."""
     sock = hub._clearance_socket

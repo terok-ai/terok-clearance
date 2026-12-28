@@ -62,6 +62,16 @@ class TestCallbackNotifier:
         assert received[0].state == "unknown"
         assert received[0].actions == []
 
+    async def test_an_update_that_fails_leaves_the_action(self) -> None:
+        """The consumer still shows the old view, and its buttons must work."""
+        notifier = CallbackNotifier(on_notify=Mock(side_effect=RuntimeError("no screen")))
+        callback = Mock()
+        await notifier.on_action(1, callback)
+        with pytest.raises(RuntimeError):
+            await notifier.notify("Update", replaces_id=1)
+        notifier.invoke_action(1, "allow")
+        callback.assert_called_once_with("allow")
+
     async def test_close_notifies_consumer(self) -> None:
         """The on_close hook tells the frontend which notification has gone."""
         closed = Mock()

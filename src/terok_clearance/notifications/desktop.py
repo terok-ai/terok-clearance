@@ -491,8 +491,6 @@ class DbusNotifier:
         [`Notifier`][terok_clearance.notifications.protocol.Notifier] conformance so callers
         don't have to branch on notifier kind.
         """
-        if replaces_id:
-            self._callbacks.pop(replaces_id, None)
         await self.connect()
         conn = cast(_Connection, self._conn)  # connect() post-condition
 
@@ -500,7 +498,7 @@ class DbusNotifier:
         for action_id, label in actions:
             actions_flat.extend((action_id, label))
 
-        return await conn.interface.call_notify(
+        notification_id = await conn.interface.call_notify(
             self._app_name,
             replaces_id,
             app_icon or _default_app_icon(),
@@ -510,6 +508,9 @@ class DbusNotifier:
             dict(hints) if hints is not None else {},
             timeout_ms,
         )
+        # The one it replaces was on the screen until now, and its buttons worked.
+        self._callbacks.pop(replaces_id, None)
+        return notification_id
 
     async def on_action(
         self,

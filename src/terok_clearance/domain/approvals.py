@@ -131,13 +131,15 @@ class ApprovalInbox[T]:
         return self._put(ApprovalRequest(request_id, subject, uuid4().hex, deadline))
 
     def repeat(self, request_id: str, subject: T, deadline: float | None = None) -> None:
-        """Count one more report of a pending request, so that observers show it again.
+        """Count one more report of an unsettled request, so that observers show it again.
 
         The report brings a new deadline, and a *subject* that asks the same
-        with newer details.
+        with newer details.  During a decision they wait until the effect has
+        refused, which opens the request again.
         """
+        self.expire()
         request = self.get(request_id)
-        if request is not None and request.state is ApprovalState.PENDING:
+        if request and request.state in {ApprovalState.PENDING, ApprovalState.APPLYING}:
             self._put(
                 replace(request, subject=subject, deadline=deadline, reports=request.reports + 1)
             )
@@ -179,34 +181,51 @@ class ApprovalInbox[T]:
         if action not in VERDICT_ACTIONS:
             raise ApprovalRefused(f"There is no action {action!r}")
         request = self._decidable(revision)
-        claim = self._put(
-            replace(request, state=ApprovalState.APPLYING, action=action, detail="", deadline=None)
-        )
-        settled = replace(claim, state=ApprovalState.UNKNOWN, detail="The decision was interrupted")
+        self._put(replace(request, state=ApprovalState.APPLYING, action=action, detail=""))
         try:
-            outcome = await self._run(claim.subject, action)
-            settled = replace(settled, detail=outcome.detail)
-            if outcome.ok:
-                deadline = self._clock() + APPLIED_RETENTION_S
-                settled = replace(settled, state=ApprovalState.APPLIED, deadline=deadline)
+            outcome = await self._run(request.subject, action)
         except ApprovalRefused as exc:
-            settled = replace(request, revision=uuid4().hex, detail=str(exc))
+            self._settle(revision, ApprovalState.PENDING, str(exc))
             raise
-        finally:
-            if self.get(claim.request_id) is claim:
-                self._put(settled)
+        except BaseException:
+            self._settle(revision, ApprovalState.UNKNOWN, "The decision was interrupted")
+            raise
+        state = ApprovalState.APPLIED if outcome.ok else ApprovalState.UNKNOWN
+        self._settle(revision, state, outcome.detail)
         return outcome
 
     def _decidable(self, revision: str) -> ApprovalRequest[T]:
         """Return the pending request with this *revision*, or refuse."""
         if not self._available:
             raise ApprovalRefused(self._reason or "Approval source unavailable")
-        request = next((r for r in self._requests.values() if r.revision == revision), None)
+        request = self._find(revision)
         if request is None or self._expired(request):
             raise ApprovalRefused("The request is no longer open")
         if request.state is not ApprovalState.PENDING:
             raise ApprovalRefused("The request is already decided")
         return request
+
+    def _find(self, revision: str) -> ApprovalRequest[T] | None:
+        """Return the request that has this *revision*, or ``None``."""
+        return next((r for r in self._requests.values() if r.revision == revision), None)
+
+    def _settle(self, revision: str, state: ApprovalState, detail: str) -> None:
+        """Record how a decision ended, unless its request was dropped in the meantime.
+
+        A request that is pending again is a new offer.  A confirmation stays
+        long enough to be seen, and an open outcome has no deadline.
+        """
+        claim = self._find(revision)
+        if claim is None:
+            return
+        match state:
+            case ApprovalState.PENDING:
+                claim = replace(claim, action="", revision=uuid4().hex)
+            case ApprovalState.APPLIED:
+                claim = replace(claim, deadline=self._clock() + APPLIED_RETENTION_S)
+            case ApprovalState.UNKNOWN:
+                claim = replace(claim, deadline=None)
+        self._put(replace(claim, state=state, detail=detail))
 
     async def _run(self, subject: T, action: VerdictAction) -> DecisionOutcome:
         """Run the effect; an error other than a refusal says nothing about what it did."""
@@ -218,8 +237,12 @@ class ApprovalInbox[T]:
             return DecisionOutcome(False, str(exc) or type(exc).__name__)
 
     def _expired(self, request: ApprovalRequest[T]) -> bool:
-        """Whether the deadline of *request* has passed.  An open outcome has none."""
-        return request.deadline is not None and request.deadline <= self._clock()
+        """Whether the deadline of *request* has passed.  While an effect runs, it does not count."""
+        return (
+            request.state is not ApprovalState.APPLYING
+            and request.deadline is not None
+            and request.deadline <= self._clock()
+        )
 
     # ── observers ──────────────────────────────────────────────────────
 

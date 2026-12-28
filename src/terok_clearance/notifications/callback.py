@@ -124,11 +124,12 @@ class CallbackNotifier:
         """Record the notification and invoke the ``on_notify`` hook.
 
         Returns a monotonically increasing ID, or *replaces_id* for updates.
+        The action of a notification that is replaced ends only once the hook
+        has taken the update.
         """
         nid = replaces_id if replaces_id else self._next_id
         if not replaces_id:
             self._next_id += 1
-        self._callbacks.pop(nid, None)
         notification = Notification(
             nid=nid,
             summary=summary,
@@ -145,6 +146,7 @@ class CallbackNotifier:
         )
         if self._on_notify:
             self._on_notify(notification)
+        self._callbacks.pop(nid, None)
         return nid
 
     async def on_action(

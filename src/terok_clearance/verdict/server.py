@@ -83,7 +83,7 @@ async def run_shield(
         raise VerdictRefused(reason="terok-shield not found on PATH")
     # A pipe would stay open as long as any child of shield does.  With a file,
     # the end of shield itself decides; in memory, a full disk cannot spoil it.
-    with open(os.memfd_create("terok-shield-stderr"), "r+b") as stderr:
+    with open(os.memfd_create("terok-shield-stderr"), "r+b") as stderr:  # NOSONAR S7493 - in memory
         try:
             proc = await asyncio.create_subprocess_exec(
                 shield_binary,

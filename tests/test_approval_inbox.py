@@ -60,12 +60,17 @@ def inbox(effect: AsyncMock, clock: SimpleNamespace) -> ApprovalInbox[Subject]:
 async def applying(
     inbox: ApprovalInbox[Subject], effect: AsyncMock, request: ApprovalRequest[Subject]
 ) -> AsyncIterator[tuple[asyncio.Task[DecisionOutcome], asyncio.Event]]:
-    """Hold *effect* in the middle of a decision until the yielded event is set."""
+    """Hold *effect* in the middle of a decision until the yielded event is set.
+
+    A return value of *effect* that is an exception is raised instead.
+    """
     entered, release = asyncio.Event(), asyncio.Event()
 
     async def apply(*_: object) -> DecisionOutcome:
         entered.set()
         await release.wait()
+        if isinstance(effect.return_value, Exception):
+            raise effect.return_value
         return effect.return_value
 
     effect.side_effect = apply
@@ -135,19 +140,50 @@ def test_a_report_renews_a_pending_request(inbox: ApprovalInbox[Subject]) -> Non
     assert inbox.snapshot().requests == (renewed,)
 
 
-async def test_a_report_does_not_touch_a_decided_request(
-    inbox: ApprovalInbox[Subject], effect: AsyncMock
+def test_a_report_does_not_renew_an_expired_request(
+    inbox: ApprovalInbox[Subject], clock: SimpleNamespace
 ) -> None:
-    """During the decision and after it, the request stays as the operator saw it."""
-    request = inbox.offer(REQUEST_ID, Subject())
+    """Its revision was refused already, so it must not take a decision again."""
+    inbox.offer(REQUEST_ID, Subject(), 20.0)
+    clock.now = 20.0
+
+    inbox.repeat(REQUEST_ID, Subject(), 30.0)
+
+    assert inbox.snapshot().requests == ()
+
+
+async def test_a_report_during_a_decision_is_for_the_next_one(
+    inbox: ApprovalInbox[Subject], effect: AsyncMock, clock: SimpleNamespace
+) -> None:
+    """The effect keeps its subject; if it refuses, the request opens with the newest report."""
+    request = inbox.offer(REQUEST_ID, Subject(), 20.0)
+    effect.return_value = ApprovalRefused("not allowed")
     async with applying(inbox, effect, request) as (decision, release):
-        inbox.repeat(REQUEST_ID, Subject("renamed"))
+        inbox.repeat(REQUEST_ID, Subject("renamed"), 30.0)
+        clock.now = 25.0
         release.set()
-        await decision
+        with pytest.raises(ApprovalRefused):
+            await decision
+
+    again = inbox.get(REQUEST_ID)
+    assert (again.state, again.detail, again.reports) == ("pending", "not allowed", 2)
+    effect.side_effect = [DecisionOutcome(True)]
+    await inbox.decide(again.revision, "allow")
+    assert [call.args[0] for call in effect.await_args_list] == [Subject(), Subject("renamed")]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+async def test_a_report_does_not_touch_a_settled_request(
+    inbox: ApprovalInbox[Subject], effect: AsyncMock, confirmed: bool
+) -> None:
+    """It stays as the operator saw it; to ask again is up to the application."""
+    effect.return_value = DecisionOutcome(confirmed)
+    await inbox.decide(inbox.offer(REQUEST_ID, Subject()).revision, "allow")
+    settled = inbox.snapshot()
+
     inbox.repeat(REQUEST_ID, Subject("renamed"))
 
-    settled = inbox.get(REQUEST_ID)
-    assert (settled.subject, settled.reports) == (Subject(), 1)
+    assert inbox.snapshot() == settled
 
 
 async def test_expiry_drops_what_is_unanswered_or_confirmed(

@@ -227,16 +227,50 @@ async def test_a_block_without_a_destination_is_not_asked(desk: Desk) -> None:
     assert await desk.listed() == []
 
 
-async def test_a_block_during_a_verdict_changes_nothing(desk: Desk) -> None:
+@pytest.mark.parametrize(("outcome", "state"), SETTLED)
+async def test_a_block_during_a_verdict_asks_nothing_new(
+    desk: Desk, outcome: DecisionOutcome, state: str
+) -> None:
     """The connection was refused before the verdict could hold, so it belongs to it."""
     approval = await desk.ask()
-    async with desk.applying(approval, DecisionOutcome(True)) as finish:
-        before = await desk.listed()
+    async with desk.applying(approval, outcome) as finish:
         await desk.block()
-        assert await desk.listed() == before
+        assert await desk.states() == {DOMAIN: "applying"}
         await finish()
 
-    assert await desk.states() == {DOMAIN: "applied"}
+    assert await desk.states() == {DOMAIN: state}
+
+
+async def test_a_question_that_opens_again_counts_from_its_last_block(
+    desk: Desk, clock: SimpleNamespace
+) -> None:
+    """Shield refused the verdict, and the block that came meanwhile still needs an answer."""
+    approval = await desk.ask()
+    clock.now += VERDICT_TTL - 1
+    async with desk.applying(approval, ApprovalRefused("not allowed")) as finish:
+        await desk.block(dest=DEST_IP_ALT, port=80)
+        clock.now += VERDICT_TTL - 1
+        with pytest.raises(DecisionRefused):
+            await finish()
+
+    [again] = await desk.listed()
+    assert (again.state, again.detail, again.reports) == ("pending", "not allowed", 2)
+    assert (again.event.dest, again.event.port) == (DEST_IP_ALT, 80)
+    desk.helper.apply.side_effect = None
+    assert (await desk.decide(again))["ok"]
+
+
+async def test_a_block_after_the_deadline_asks_anew(desk: Desk, clock: SimpleNamespace) -> None:
+    """The expired question took no answer any more, and it takes none now."""
+    expired = await desk.ask()
+    clock.now += VERDICT_TTL
+
+    again = await desk.ask()
+
+    assert (again.revision != expired.revision, again.reports) == (True, 1)
+    with pytest.raises(DecisionRefused):
+        await desk.decide(expired)
+    assert (await desk.decide(again))["ok"]
 
 
 @pytest.mark.parametrize(("outcome", "state"), SETTLED)
@@ -517,15 +551,37 @@ async def test_a_full_inbox_drops_the_oldest_open_question(small_desk: Desk) -> 
     }
 
 
-async def test_a_full_inbox_without_open_questions_drops_the_new_one(small_desk: Desk) -> None:
-    """What became of a verdict is worth more than another question."""
-    for domain in ("one.example", "two.example", "three.example"):
-        await small_desk.decide(await small_desk.ask(domain))
-    settled = await small_desk.listed()
+async def test_a_confirmed_verdict_makes_room_before_a_question(small_desk: Desk) -> None:
+    """Nobody has to do anything about it any more."""
+    await small_desk.block("oldest.example")
+    await small_desk.decide(await small_desk.ask("applied.example"))
+    await small_desk.block("middle.example")
 
     await small_desk.block("newest.example")
 
-    assert await small_desk.listed() == settled
+    assert await small_desk.states() == {
+        "oldest.example": "pending",
+        "middle.example": "pending",
+        "newest.example": "pending",
+    }
+
+
+@pytest.mark.parametrize(("outcome", "state"), SETTLED)
+async def test_a_full_inbox_without_open_questions_drops_the_oldest_verdict(
+    small_desk: Desk, outcome: DecisionOutcome, state: str
+) -> None:
+    """No verdict, however it ended, shuts a new question out."""
+    small_desk.helper.apply.return_value = outcome
+    for domain in ("one.example", "two.example", "three.example"):
+        await small_desk.decide(await small_desk.ask(domain))
+
+    await small_desk.block("newest.example")
+
+    assert await small_desk.states() == {
+        "two.example": state,
+        "three.example": state,
+        "newest.example": "pending",
+    }
 
 
 async def test_a_question_asked_anew_costs_no_other_question(small_desk: Desk) -> None:

@@ -36,7 +36,6 @@ from terok_clearance.domain.approvals import (
     ApprovalRefused,
     ApprovalState,
     DecisionOutcome,
-    InboxFull,
 )
 from terok_clearance.domain.events import ClearanceEvent, Dossier, VerdictAction
 from terok_clearance.domain.verdict_ttl import DEFAULT_VERDICT_TTL, parse_verdict_ttl
@@ -67,10 +66,18 @@ VERDICT_TTL_CONFIG_KEY = "verdict_ttl"
 #: How often the hub drops the approvals whose deadline has passed.
 _EXPIRY_INTERVAL_S = 10.0
 
-#: How many approvals the hub holds.  A container that tries more destinations
-#: than anybody can answer loses the oldest open questions, not the newest.
-#: Every change sends all of them to every client.
+#: How many approvals the hub holds.  Every change sends all of them to every client.
 _MAX_APPROVALS = 256
+
+#: Whose place a new question takes when the inbox is full, the oldest of a kind
+#: first.  A confirmed verdict needs no more attention, and a question comes back
+#: with its next block.  Nothing else tells of an open outcome.
+_LEAST_NEEDED = (
+    ApprovalState.APPLIED,
+    ApprovalState.PENDING,
+    ApprovalState.UNKNOWN,
+    ApprovalState.APPLYING,
+)
 
 #: The only key a per-container hub accepts for its container: the 12-char
 #: short id the shield reader stamps on every event.  The reader takes the
@@ -470,21 +477,14 @@ class ClearanceHub:
             return
         question = f"{event.container} {event.target}"
         deadline = None if self._verdict_ttl is None else time.monotonic() + self._verdict_ttl
+        self._drop_expired()
         known = self._inbox.get(question)
         if known and known.state in {ApprovalState.PENDING, ApprovalState.APPLYING}:
             self._inbox.repeat(question, event, deadline)
             return
         self._inbox.invalidate([question])
-        self._drop_expired()
-        approvals = self._inbox.snapshot().requests
-        if len(approvals) >= _MAX_APPROVALS:
-            unanswered = [a.request_id for a in approvals if a.state is ApprovalState.PENDING]
-            self._inbox.invalidate(unanswered[:1])
-        try:
-            self._inbox.offer(question, event, deadline)
-        except InboxFull as exc:
-            _log.warning("dropping prompt for %s → %s: %s", event.container, event.target, exc)
-            return
+        self._make_room()
+        self._inbox.offer(question, event, deadline)
         _log.info(
             "blocked: %s → %s, port %d [%s]",
             event.container,
@@ -492,6 +492,15 @@ class ClearanceHub:
             event.port,
             event.request_id,
         )
+
+    def _make_room(self) -> None:
+        """Drop the approval that is needed least when the inbox is full."""
+        approvals = self._inbox.snapshot().requests
+        if len(approvals) >= _MAX_APPROVALS:
+            least = min(approvals, key=lambda approval: _LEAST_NEEDED.index(approval.state))
+            event = least.subject
+            _log.info("no more room: %s → %s", event.container, event.target)
+            self._inbox.invalidate([least.request_id])
 
     def _drop_expired(self) -> None:
         """Drop approvals past their deadline."""

@@ -64,9 +64,7 @@ async def set_container_mute(socket_path: Path, container: str, muted: bool) -> 
     serve): a one-shot caller has nothing else to tell the operator, and a
     guess would put a mute on screen that the hub never applied.
     """
-    async with Connections(socket_path).open(Clearance1Interface) as hub:
-        reply = await hub.SetMute(container=container, muted=muted)
-    return bool(reply["muted"])
+    return await _set_mute(Connections(socket_path), container, muted)
 
 
 async def container_mutes(socket_path: Path) -> frozenset[str]:
@@ -81,9 +79,7 @@ async def container_mutes(socket_path: Path) -> frozenset[str]:
     (a varlink ``org.varlink.service.MethodNotFound`` error).  Either way the
     state is unknown, which a caller must show as unknown — never as audible.
     """
-    async with Connections(socket_path).open(Clearance1Interface) as hub:
-        reply = await hub.Mutes()
-    return frozenset(reply["containers"])
+    return await _mutes(Connections(socket_path))
 
 
 class ClearanceClient:
@@ -202,7 +198,7 @@ class ClearanceClient:
         unknown — the reason is logged at WARNING — and a UI must say so
         rather than claim either state.
         """
-        return await self._answer(set_container_mute(self._socket_path, container, muted))
+        return await self._answer(_set_mute(self._connections, container, muted))
 
     async def mutes(self) -> frozenset[str] | None:
         """Read back which containers the hub is not prompting about, via ``Mutes()``.
@@ -212,7 +208,7 @@ class ClearanceClient:
         connection, or a hub that predates ``Mutes()``.  ``None`` must read as
         "unknown", never as "not muted"; the reason is logged at WARNING.
         """
-        return await self._answer(container_mutes(self._socket_path))
+        return await self._answer(_mutes(self._connections))
 
     async def _answer[T](self, call: Awaitable[T]) -> T | None:
         """Return the hub's answer, or ``None`` and a log line when there is none."""
@@ -223,6 +219,20 @@ class ClearanceClient:
             reason = str(exc) or type(exc).__name__
             _log.warning("clearance hub %s gave no answer: %s", self._socket_path, reason)
             return None
+
+
+async def _set_mute(connections: Connections, container: str, muted: bool) -> bool:
+    """Send one mute, and return the state the hub now holds."""
+    async with connections.open(Clearance1Interface) as hub:
+        reply = await hub.SetMute(container=container, muted=muted)
+    return bool(reply["muted"])
+
+
+async def _mutes(connections: Connections) -> frozenset[str]:
+    """Ask the hub which containers are muted."""
+    async with connections.open(Clearance1Interface) as hub:
+        reply = await hub.Mutes()
+    return frozenset(reply["containers"])
 
 
 async def _follow_approvals(hub: VarlinkInterfaceProxy, deliver: ApprovalCallback) -> None:
