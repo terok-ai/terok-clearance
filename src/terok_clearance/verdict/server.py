@@ -55,11 +55,11 @@ _log = logging.getLogger(__name__)
 #: outcome instead of letting the RPC call hang.
 _SHIELD_CLI_TIMEOUT_S = 10.0
 
-#: Cap stderr bytes we forward back to the hub.  Desktop popups can't
-#: render multi-kilobyte bodies; clients truncate too.  Prevents a
+#: Cap on what we forward of shield's stderr to the hub.  Desktop popups
+#: can't render multi-kilobyte bodies; clients truncate too.  Prevents a
 #: shield crash dump from travelling end-to-end as a varlink error
 #: parameter.
-_STDERR_CAP_BYTES = 512
+_SNIPPET_MAX_LEN = 512
 
 #: The exit status of a ``terok-shield`` that refused a verdict and changed
 #: nothing.  After any other failure the ruleset may have changed.
@@ -73,7 +73,8 @@ async def run_shield(
 
     Shield gets `_SHIELD_CLI_TIMEOUT_S`, and then ends with all it has started.
     A failure or a timeout folds into ``(False, reason)``: nobody knows what
-    shield did until then.  ``snippet`` is capped at `_STDERR_CAP_BYTES`.
+    shield did until then.  ``snippet`` has at most `_SNIPPET_MAX_LEN` characters:
+    the error that shield ended with, or the start of its stderr if it named none.
 
     Raises [`VerdictRefused`][terok_clearance.verdict.interface.VerdictRefused]
     when shield refused the verdict, or could not be started at all.
@@ -105,7 +106,9 @@ async def run_shield(
             _log.warning("shield %s timed out after %gs", action, _SHIELD_CLI_TIMEOUT_S)
             return False, f"timed out after {_SHIELD_CLI_TIMEOUT_S}s"
         stderr.seek(0)
-        snippet = stderr.read(_STDERR_CAP_BYTES).decode(errors="replace").strip()
+        said = stderr.read().decode(errors="replace")
+    _log_lines, _, error = f"\n{said}".partition("\nError: ")
+    snippet = (error or said).strip()[:_SNIPPET_MAX_LEN]
     ok = proc.returncode == 0
     if not ok:
         snippet = snippet or f"terok-shield ended with status {proc.returncode}"

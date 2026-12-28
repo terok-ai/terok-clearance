@@ -64,6 +64,20 @@ async def test_exit_status_3_is_a_refusal(shield: Callable[[str], str]) -> None:
 
 
 @pytest.mark.asyncio
+async def test_the_reason_is_the_error_and_not_the_log_lines_before_it(
+    shield: Callable[[str], str],
+) -> None:
+    """Shield logs to stderr too, and its warnings alone can fill the length that a popup takes."""
+    log = "for _ in 1 2 3 4 5 6 7 8 9; do echo 2026-01-01 WARNING no resolver, no Error: here; done"
+    error = "Error: nft failed: Error: not permitted\nError: the second line"
+    with pytest.raises(VerdictRefused) as refused:
+        await run_shield(
+            shield(f"{{ {log}; printf '{error}'; }} >&2; exit 3"), CONTAINER, DOMAIN, "allow"
+        )
+    assert refused.value.reason == "nft failed: Error: not permitted\nError: the second line"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["exit 1", "kill -9 $$"])
 async def test_nonzero_exit_returns_stderr_snippet(shield: Callable[[str], str], end: str) -> None:
     """After any other failure, or a crash, nobody knows what shield did."""
