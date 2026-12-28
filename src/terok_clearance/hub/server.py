@@ -372,7 +372,11 @@ class ClearanceHub:
         )
 
     async def stop(self) -> None:
-        """Close the varlink server + ingester; drain subscriber queues."""
+        """Close the varlink server + ingester; drain subscriber queues.
+
+        The socket file goes too: it tells a UI that this hub, and with it
+        the container, can still be asked.
+        """
         if self._varlink_server is not None:
             # ``close()`` on its own only stops accepting new connections;
             # existing subscribers would sit forever in ``queue.get()`` and
@@ -390,6 +394,7 @@ class ClearanceHub:
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(self._varlink_server.wait_closed(), timeout=1.0)
             self._varlink_server = None
+            self._clearance_socket.unlink(missing_ok=True)
         if self._ingester is not None:
             with contextlib.suppress(Exception):
                 await self._ingester.stop()

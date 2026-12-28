@@ -12,7 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from terok_clearance import ClearanceClient, ClearanceHub, VerdictClient, VerdictServer
+from terok_clearance import (
+    CallbackNotifier,
+    ClearanceClient,
+    ClearanceHub,
+    MultiSocketSubscriber,
+    VerdictClient,
+    VerdictServer,
+)
 from terok_clearance.domain.approvals import ApprovalRefused
 from terok_clearance.domain.events import ClearanceEvent
 from terok_clearance.wire.interface import ShieldApproval
@@ -152,3 +159,21 @@ async def test_the_first_decision_wins_and_every_client_sees_it(chain: _Chain) -
     for ui in (chain.first, chain.second):
         assert (await ui.until({DOMAIN: "applied"}))[DOMAIN].action == "allow"
     assert chain.verdicts() == [f"allow {CONTAINER} {DOMAIN}"]
+
+
+async def test_a_hub_that_ends_takes_its_questions_off_the_screen(chain: _Chain) -> None:
+    """The reader may end after the hub, so nobody else tells a UI that the container is gone."""
+    shown: dict[int, str] = {}
+    ui = MultiSocketSubscriber(
+        CallbackNotifier(lambda n: shown.update({n.nid: n.summary}), on_close=shown.pop),
+        socket_glob=str(chain.directory / "hub.sock"),
+        rescan_interval_s=0.01,
+    )
+    await ui.start()
+    try:
+        await chain.block(DOMAIN)
+        await eventually(lambda: list(shown.values()) == [f"Blocked: {DOMAIN}"])
+        await chain.hub.stop()
+        await eventually(lambda: not shown)
+    finally:
+        await ui.stop()
