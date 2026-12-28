@@ -479,6 +479,7 @@ class DbusNotifier:
         project: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
         task_id: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
         task_name: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
+        state: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
     ) -> int:
         """Send a desktop notification.
 
@@ -490,6 +491,8 @@ class DbusNotifier:
         [`Notifier`][terok_clearance.notifications.protocol.Notifier] conformance so callers
         don't have to branch on notifier kind.
         """
+        if replaces_id:
+            self._callbacks.pop(replaces_id, None)
         await self.connect()
         conn = cast(_Connection, self._conn)  # connect() post-condition
 

@@ -50,6 +50,25 @@ class TestCallbackNotifier:
         nid = await notifier.notify("Title")
         assert nid >= 1
 
+    async def test_notify_carries_state_and_retires_replaced_callback(self) -> None:
+        """An update carries its state, and takes the buttons of the notification it replaces."""
+        received: list[Notification] = []
+        notifier = CallbackNotifier(on_notify=received.append)
+        callback = Mock()
+        await notifier.on_action(1, callback)
+        await notifier.notify("Unknown", replaces_id=1, state="unknown", timeout_ms=0)
+        notifier.invoke_action(1, "allow")
+        callback.assert_not_called()
+        assert received[0].state == "unknown"
+        assert received[0].actions == []
+
+    async def test_close_notifies_consumer(self) -> None:
+        """The on_close hook tells the frontend which notification has gone."""
+        closed = Mock()
+        notifier = CallbackNotifier(on_close=closed)
+        await notifier.close(1)
+        closed.assert_called_once_with(1)
+
     async def test_on_action_stores_callback(self, notifier: CallbackNotifier) -> None:
         """on_action() stores a callback for later invocation."""
         cb = Mock()

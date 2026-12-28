@@ -31,6 +31,7 @@ class Notifier(Protocol):
         project: str = "",
         task_id: str = "",
         task_name: str = "",
+        state: str = "",
     ) -> int:
         """Send a desktop notification.
 
@@ -61,6 +62,9 @@ class Notifier(Protocol):
             task_name: Human-readable task label from terok's metadata —
                 mutable at any point in the task's life, so resolved live
                 by callers, not snapshotted.  Empty when unknown.
+            state: Structured presentation state: pending, applying, unknown,
+                allowed or denied. Empty for unrelated notifications. Desktop
+                backends render the summary/body instead.
 
         Returns:
             Server-assigned notification ID (``0`` for null implementations).

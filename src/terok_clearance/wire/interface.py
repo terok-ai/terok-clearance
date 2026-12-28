@@ -1,24 +1,26 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""The ``org.terok.Clearance1`` varlink interface — events out, verdicts in.
+"""The ``org.terok.Clearance1`` varlink interface: what a hub offers its UIs.
 
-Subscribers call ``Subscribe()`` with ``more=true`` and receive a stream
-of [`ClearanceEvent`][terok_clearance.domain.events.ClearanceEvent] records until
-the connection closes.  Verdict clients call ``Verdict()`` as a regular
-RPC; the hub validates the ``(container, request_id, dest)`` triple
-against its live-pending state before shelling out to ``terok-shield``.
+``WatchApprovals`` streams the approvals the hub holds: every blocked
+destination that waits for a verdict, and what became of the recent ones.
+``Decide`` answers one of them.  ``Subscribe`` streams what happens to the
+container and its shield.  ``SetMute`` and ``Mutes`` choose whose blocks are
+put to an operator at all.
 
-The whole surface is typed-Python → `asyncvarlink` derives the
-varlink IDL from these annotations, so there's no hand-authored
-``.varlink`` file to drift from the code.  ``varlinkctl`` can still
-introspect the service at runtime via the standard
-``org.varlink.service.GetInterfaceDescription`` method.
+`asyncvarlink` derives the varlink IDL from the annotations in this module, and
+``varlinkctl`` can read it from a running hub.  The annotations must stay real
+objects, so this module does without ``from __future__ import annotations``.
 """
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
+from dataclasses import dataclass
+from typing import TypedDict
 
-from asyncvarlink import VarlinkInterface, varlinkmethod
+from asyncvarlink import TypedVarlinkErrorReply, VarlinkInterface, varlinkmethod
+from asyncvarlink.serviceerrors import MethodNotFound
 
 from terok_clearance.domain.events import ClearanceEvent
 
@@ -28,76 +30,129 @@ from terok_clearance.domain.events import ClearanceEvent
 CLEARANCE_INTERFACE_NAME = "org.terok.Clearance1"
 
 
+@dataclass(frozen=True)
+class ShieldApproval:
+    """One blocked destination, and how far its verdict has come.
+
+    ``event`` is the block as the shield reported it.  ``state`` is a value of
+    [`ApprovalState`][terok_clearance.domain.approvals.ApprovalState],
+    ``action`` the verdict that was given, and ``detail`` says why a verdict
+    did not go through.  ``revision`` goes back to the hub with the decision,
+    and changes when the hub asks again.  ``reports`` counts the blocks since
+    the question was put.
+    """
+
+    event: ClearanceEvent
+    revision: str
+    state: str = "pending"
+    action: str = ""
+    detail: str = ""
+    reports: int = 1
+
+
+class DecisionReply(TypedDict):
+    """The answer to ``Decide``: whether shield confirmed the verdict, and its words if not."""
+
+    ok: bool
+    detail: str
+
+
+class DecisionRefused(TypedVarlinkErrorReply, interface=CLEARANCE_INTERFACE_NAME, paramprefix=""):
+    """``Decide`` changed nothing, and ``reason`` says why."""
+
+    class Parameters:
+        """Typed payload for the varlink error reply."""
+
+        reason: str
+
+    def __str__(self) -> str:
+        """Return the reason, ready for the operator."""
+        return str(self.parameters["reason"])
+
+
+class UnknownContainer(TypedVarlinkErrorReply, interface=CLEARANCE_INTERFACE_NAME, paramprefix=""):
+    """``SetMute`` named a container this hub does not serve.
+
+    A per-container hub knows its container by one canonical key — the
+    12-char short id every event carries — plus the aliases its launcher
+    registered (the full id, the podman name).  Any other key could never
+    match an event, so accepting it would report a mute while every prompt
+    kept coming.  ``expected`` is the canonical key the caller should have
+    used.
+    """
+
+    class Parameters:
+        """Typed payload for the varlink error reply."""
+
+        container: str
+        expected: str
+
+    def __str__(self) -> str:
+        """Name the container that this hub serves."""
+        return f"this hub serves {self.parameters['expected']}, not {self.parameters['container']}"
+
+
 class Clearance1Interface(VarlinkInterface, name=CLEARANCE_INTERFACE_NAME):
-    """Varlink interface served by the clearance hub.
-
-    The hub's behaviour is injected as callables so the state machine
-    stays testable without a live varlink connection:
-
-    * ``event_stream_factory`` — returns a fresh ``AsyncIterator``
-      yielding [`ClearanceEvent`][terok_clearance.ClearanceEvent] instances.  The hub owns one
-      per connected subscriber so backpressure is local to the slow
-      client.
-    * ``apply_verdict`` — validates the triple and, on success, shells
-      out to ``terok-shield``.  Raises a typed varlink error for any
-      refusal path; returns ``True`` only when the shield invocation
-      itself succeeded.
-    * ``set_mute`` — stops (or resumes) the prompts for one container.
-      Mute is about who is asked, never about what the shield does: the
-      connection was already refused before the hub saw it.
-    * ``mutes`` — reads the mute set back, so a UI can show the state the
-      hub actually holds instead of the last thing it asked for.
+    """The methods a hub serves, bound to the functions that do the work.
 
     Containers are addressed by the key their events carry in
     ``ClearanceEvent.container``: under the terok supervisor, the 12-char
     short container id — never the podman name or a task name.
     """
 
+    errors = (DecisionRefused, UnknownContainer, MethodNotFound)
+
     def __init__(
         self,
-        event_stream_factory: Callable[[], AsyncIterator[ClearanceEvent]],
-        apply_verdict: Callable[[str, str, str, str], Awaitable[bool]],
+        *,
+        approvals: Callable[[], AsyncGenerator[list[ShieldApproval]]],
+        decide: Callable[[str, str], Awaitable[DecisionReply]],
+        events: Callable[[], AsyncGenerator[ClearanceEvent]],
         set_mute: Callable[[str, bool], Awaitable[bool]],
         mutes: Callable[[], Awaitable[list[str]]],
     ) -> None:
-        """Bind the event stream factory and the verdict, mute and mute-query callables."""
-        self._event_stream_factory = event_stream_factory
-        self._apply_verdict = apply_verdict
+        """Bind the methods; *approvals* and *events* start one stream for each caller."""
+        self._approvals = approvals
+        self._decide = decide
+        self._events = events
         self._set_mute = set_mute
         self._mutes = mutes
 
+    @varlinkmethod(return_parameter="approvals", delay_generator=False)
+    async def WatchApprovals(self) -> AsyncIterator[list[ShieldApproval]]:  # noqa: N802
+        """Send every approval the hub holds, at once and after each change.
+
+        Each reply is complete, so a UI that connects late or reconnects has
+        missed nothing that still matters.
+        """
+        async with aclosing(self._approvals()) as replies:
+            async for approvals in replies:
+                yield approvals
+
+    @varlinkmethod()
+    async def Decide(self, *, revision: str, action: str) -> DecisionReply:  # noqa: N802
+        """Give the verdict *action* (``allow`` or ``deny``) for one pending approval.
+
+        The approval names the destination, so a caller cannot choose another
+        one.  Of several callers, the first one decides.  ``ok`` is false when
+        nobody can say whether shield applied the verdict.
+
+        Raises [`DecisionRefused`][terok_clearance.wire.interface.DecisionRefused]
+        when nothing was applied: the approval is not pending, or shield
+        refused the verdict.  In the second case it is pending again.
+        """
+        return await self._decide(revision, action)
+
     @varlinkmethod(return_parameter="event", delay_generator=False)
     async def Subscribe(self) -> AsyncIterator[ClearanceEvent]:  # noqa: N802
-        """Stream hub events to this caller until the connection closes.
+        """Stream container and shield events until the connection closes.
 
-        Every yield is forwarded immediately with ``continues=true``;
-        the stream ends only when the client disconnects.  A buffered
-        (``delay_generator=True``) stream would hold the first event
-        until a second arrives, breaking the "something just happened"
-        liveness contract operators expect from a notification channel.
+        Events before the call are not repeated.  Approvals are not among
+        them: ``WatchApprovals`` has those.
         """
-        async for event in self._event_stream_factory():
-            yield event
-
-    @varlinkmethod(return_parameter="ok")
-    async def Verdict(  # noqa: N802
-        self, *, container: str, request_id: str, dest: str, action: str
-    ) -> bool:
-        """Apply *action* (``allow`` / ``deny``) to *dest* for *container*.
-
-        Returns ``True`` when ``terok-shield`` accepted the verdict.
-        Raises [`UnknownRequest`][terok_clearance.wire.errors.UnknownRequest],
-        [`VerdictTupleMismatch`][terok_clearance.wire.errors.VerdictTupleMismatch],
-        [`InvalidAction`][terok_clearance.wire.errors.InvalidAction], or
-        [`ShieldCliFailed`][terok_clearance.wire.errors.ShieldCliFailed] on the
-        four refusal paths — clients get a typed error they can render
-        without stringly-matching the message.
-
-        Once shield has run, every subscriber also sees the outcome as a
-        ``verdict_applied`` event.  When shield refused, the event's
-        ``reason`` holds shield's stderr, so each popup can say why.
-        """
-        return await self._apply_verdict(container, request_id, dest, action)
+        async with aclosing(self._events()) as events:
+            async for event in events:
+                yield event
 
     @varlinkmethod(return_parameter="muted")
     async def SetMute(self, *, container: str, muted: bool) -> bool:  # noqa: N802
@@ -106,14 +161,13 @@ class Clearance1Interface(VarlinkInterface, name=CLEARANCE_INTERFACE_NAME):
         *container* is the key the container's events carry — the 12-char
         short id under the terok supervisor.  A hub that knows which
         container it serves refuses any other key with
-        [`UnknownContainer`][terok_clearance.wire.errors.UnknownContainer]
+        [`UnknownContainer`][terok_clearance.wire.interface.UnknownContainer]
         rather than parking it where no event will ever match.
 
-        Returns the mute state now in force.  Muting suppresses the
-        ``connection_blocked`` prompt only: the connection was refused by the
-        shield before the hub ever saw it.  Nothing is auto-allowed, and
-        nothing is auto-denied either — a mute changes what an operator is
-        asked, not what the firewall did.
+        Returns the mute state now in force.  Muting suppresses the question
+        only: the connection was refused by the shield before the hub ever
+        saw it.  Nothing is auto-allowed, and nothing is auto-denied either —
+        a mute changes what an operator is asked, not what the firewall did.
 
         The mute does not decide whether the refusal is recorded either.
         The reader still writes it to the container's audit log while the

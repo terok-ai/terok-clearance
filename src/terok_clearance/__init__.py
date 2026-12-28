@@ -5,7 +5,7 @@
 
 The operator-UI plane for terok-shield: turns shield's blocked-
 connection events into Allow/Deny prompts and routes the operator's
-verdict back to shield for enforcement.  Two axes of pluggability
+verdict back to shield for enforcement.  Three axes of pluggability
 apply:
 
 * **Producer (event source) — closed.**  Shield is the only
@@ -14,6 +14,11 @@ apply:
   ``terok-shield allow|deny``.  A non-shield "clearance" wouldn't
   work end-to-end; the package is shield's UI plane, not a generic
   firewall console.
+* **Approvals — open.**  The hub keeps its questions in an
+  [`ApprovalInbox`][terok_clearance.ApprovalInbox], and an
+  [`ApprovalPresenter`][terok_clearance.ApprovalPresenter] shows them.
+  Neither knows about shield, so another application can use a pair of
+  its own to ask its operator about something else.
 * **Operator UI (consumer) — open.**  Anything that subscribes to
   the hub's varlink stream and implements the
   [`Notifier`][terok_clearance.notifications.protocol.Notifier] protocol on
@@ -55,12 +60,23 @@ from typing import TYPE_CHECKING
 # ``terok_util`` (``COMMANDS``) stay off the import path until the
 # matching symbol is first touched.
 _LAZY = {
+    "ApprovalConflict": "terok_clearance.domain.approvals",
+    "ApprovalInbox": "terok_clearance.domain.approvals",
+    "ApprovalPrompt": "terok_clearance.notifications.approvals",
+    "ApprovalPresenter": "terok_clearance.notifications.approvals",
+    "ApprovalRefused": "terok_clearance.domain.approvals",
+    "ApprovalRequest": "terok_clearance.domain.approvals",
+    "ApprovalSnapshot": "terok_clearance.domain.approvals",
+    "ApprovalState": "terok_clearance.domain.approvals",
+    "DecisionOutcome": "terok_clearance.domain.approvals",
+    "InboxFull": "terok_clearance.domain.approvals",
     "ALL_NOTIFY_CATEGORIES": "terok_clearance.client.subscriber",
     "NOTIFY_BLOCKED": "terok_clearance.client.subscriber",
     "NOTIFY_VERDICT": "terok_clearance.client.subscriber",
     "EventSubscriber": "terok_clearance.client.subscriber",
     "MultiSocketSubscriber": "terok_clearance.client.subscriber",
     "ClearanceClient": "terok_clearance.client.client",
+    "ShieldApproval": "terok_clearance.wire.interface",
     "set_container_mute": "terok_clearance.client.client",
     "container_mutes": "terok_clearance.client.client",
     "ClearanceEvent": "terok_clearance.domain.events",
@@ -78,6 +94,14 @@ _LAZY = {
 
 __all__ = [
     "ALL_NOTIFY_CATEGORIES",
+    "ApprovalConflict",
+    "ApprovalInbox",
+    "ApprovalPrompt",
+    "ApprovalPresenter",
+    "ApprovalRefused",
+    "ApprovalRequest",
+    "ApprovalSnapshot",
+    "ApprovalState",
     "COMMANDS",
     "CallbackNotifier",
     "ClearanceClient",
@@ -85,12 +109,15 @@ __all__ = [
     "container_mutes",
     "ClearanceEvent",
     "ClearanceHub",
+    "DecisionOutcome",
     "EventSubscriber",
+    "InboxFull",
     "MultiSocketSubscriber",
     "NOTIFY_BLOCKED",
     "NOTIFY_VERDICT",
     "Notification",
     "RawClearanceSection",
+    "ShieldApproval",
     "VerdictClient",
     "VerdictServer",
     "create_notifier",
@@ -132,13 +159,25 @@ if TYPE_CHECKING:  # keep IDEs and mypy seeing the full public surface
     )
     from terok_clearance.commands import COMMANDS
     from terok_clearance.config_schema import RawClearanceSection
+    from terok_clearance.domain.approvals import (
+        ApprovalConflict,
+        ApprovalInbox,
+        ApprovalRefused,
+        ApprovalRequest,
+        ApprovalSnapshot,
+        ApprovalState,
+        DecisionOutcome,
+        InboxFull,
+    )
     from terok_clearance.domain.events import ClearanceEvent
     from terok_clearance.domain.verdict_ttl import parse_verdict_ttl
     from terok_clearance.hub.server import ClearanceHub
+    from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
     from terok_clearance.notifications.callback import CallbackNotifier, Notification
     from terok_clearance.notifications.factory import create_notifier
     from terok_clearance.verdict.client import VerdictClient
     from terok_clearance.verdict.server import VerdictServer
+    from terok_clearance.wire.interface import ShieldApproval
     from terok_clearance.wire.socket import default_clearance_socket_path
 
 __version__ = "0.0.0"

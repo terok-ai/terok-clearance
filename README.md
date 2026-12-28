@@ -41,7 +41,7 @@ sequenceDiagram
     C->>S: outbound packet to api.example.com
     S-->>C: REJECT (default-deny)
     S->>H: blocked-connection event<br/>(NFLOG → varlink)
-    H->>U: desktop notification<br/>"Allow api.example.com?"
+    H->>U: desktop notification<br/>"Blocked: api.example.com"
     U->>H: clicks "Allow"
     H->>V: Apply(container, dest, allow)
     V->>S: terok-shield allow … api.example.com
@@ -62,6 +62,9 @@ the privileged exec path isolated.
 
 ## What it provides
 
+- **Approvals for any application** — `ApprovalInbox` and
+  `ApprovalPresenter` put questions of its own to the operator, without
+  shield or a hub
 - **Async-first Python API** — `create_notifier()`, `Notifier`
   protocol, `DbusNotifier`, `CallbackNotifier`, `NullNotifier`
 - **Varlink hub** — `ClearanceHub`, `ClearanceClient`,

@@ -1,18 +1,16 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Render clearance-hub events as desktop notifications.
+"""Render what a clearance hub reports as desktop notifications.
 
-[`EventSubscriber`][terok_clearance.EventSubscriber] turns the event
-stream from one [`ClearanceClient`][terok_clearance.ClearanceClient]
-into calls on an injected
-[`Notifier`][terok_clearance.notifications.protocol.Notifier]: a block
-arrives, the operator sees a popup with Allow/Deny actions, clicks
-route back to the hub as a ``Verdict``.  Live-block dedup and
-shield-down popup tracking live here because they're presentation
-concerns; identity resolution does not — the shield reader resolves
-the orchestrator-supplied dossier at emit time and ships it on every
-event, so the renderer just reads it.
+[`EventSubscriber`][terok_clearance.EventSubscriber] follows one hub through
+its [`ClearanceClient`][terok_clearance.ClearanceClient].  The hub's approvals
+become popups with Allow/Deny actions, which an
+[`ApprovalPresenter`][terok_clearance.ApprovalPresenter] keeps in line with the
+hub; container and shield events become popups of their own.  Identity
+resolution does not live here — the shield reader resolves the
+orchestrator-supplied dossier at emit time and ships it on every event, so the
+renderer just reads it.
 
 [`MultiSocketSubscriber`][terok_clearance.MultiSocketSubscriber] fans
 several per-container hubs into one notifier: it owns an
@@ -28,22 +26,24 @@ import glob
 import logging
 import os
 from collections.abc import Coroutine, Set as AbstractSet
-from dataclasses import dataclass, field
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from dbus_fast import Variant
 
 from terok_clearance.client.client import ClearanceClient
+from terok_clearance.domain.approvals import ApprovalRequest, ApprovalSnapshot, ApprovalState
 from terok_clearance.domain.events import (
     DOSSIER_CONTAINER_NAME,
     DOSSIER_NAME,
     DOSSIER_PROJECT,
     DOSSIER_TASK,
-    VERDICT_ACTIONS,
     ClearanceEvent,
     Dossier,
 )
+from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
+from terok_clearance.wire.interface import ShieldApproval
 
 if TYPE_CHECKING:
     from terok_clearance.notifications.protocol import Notifier
@@ -61,10 +61,10 @@ _log = logging.getLogger(__name__)
 # embedded consumer that has its own filtering layer.
 
 NOTIFY_BLOCKED = "blocked"
-"""Category for ``connection_blocked`` Allow/Deny prompts (interactive)."""
+"""Category for the Allow/Deny prompts of blocked connections (interactive)."""
 
 NOTIFY_VERDICT = "verdict"
-"""Category for ``verdict_applied`` resolution popups (ack of a verdict)."""
+"""Category for the confirmation popup of a verdict that shield applied."""
 
 NOTIFY_SHIELD_UP = "shield_up"
 """Category for ``ShieldUp`` confirmation popups."""
@@ -100,16 +100,10 @@ ALL_NOTIFY_CATEGORIES: frozenset[str] = frozenset(
 # an actionable notification visible after the user clicks Allow/Deny
 # so the resolved state can overwrite it in place.
 
-_HINT_BLOCK_PENDING: dict[str, Any] = {
-    "urgency": Variant("y", 2),
-    "resident": Variant("b", True),
-}
-"""Pending-decision (ConnectionBlocked) — critical + resident."""
-
 _HINT_SECURITY_ALERT: dict[str, Any] = {
     "urgency": Variant("y", 2),
 }
-"""Shield-down / verdict-failed — critical, no resident."""
+"""Shield-down — critical, no resident."""
 
 _HINT_CONFIRMATION: dict[str, Any] = {
     "urgency": Variant("y", 1),
@@ -124,13 +118,6 @@ _HINT_LIFECYCLE: dict[str, Any] = {
 """ContainerStarted / ContainerExited — low + transient."""
 
 _PROTO_NAMES: dict[int, str] = {6: "TCP", 17: "UDP"}
-
-
-def _wallclock_hhmmss() -> str:
-    """Return the current local time as ``HH:MM:SS`` for human-facing bodies."""
-    from datetime import datetime
-
-    return datetime.now().strftime("%H:%M:%S")  # noqa: DTZ005 - display-only
 
 
 def _identity_label(dossier: Dossier, fallback_id: str) -> str:
@@ -158,26 +145,6 @@ def _identity_line(dossier: Dossier, fallback_id: str) -> str:
     """First line of a notification body — a prefixed `_identity_label`."""
     prefix = "Task" if dossier.get(DOSSIER_PROJECT) and dossier.get(DOSSIER_TASK) else "Container"
     return f"{prefix}: {_identity_label(dossier, fallback_id)}"
-
-
-def _blocked_body(
-    dossier: Dossier,
-    fallback_id: str,
-    proto_name: str,
-    count: int,
-    first_seen: str,
-) -> str:
-    """Render the body for a ConnectionBlocked notification.
-
-    For the first block the body is two lines; on every subsequent hit
-    a third line carries the counter and the wall-clock time of the
-    first block so the operator can see at a glance "how often, for how
-    long" without opening an expanded view.
-    """
-    lines = [_identity_line(dossier, fallback_id), f"Protocol: {proto_name}"]
-    if count > 1:
-        lines.append(f"Blocked {count} times since {first_seen}")
-    return "\n".join(lines)
 
 
 class _NotifyIdentityKwargs(TypedDict):
@@ -212,38 +179,40 @@ def _notify_kwargs(dossier: Dossier) -> _NotifyIdentityKwargs:
     }
 
 
-@dataclass
-class _PendingBlock:
-    """One outstanding blocked-connection event awaiting an operator verdict.
+def _approval_request(approval: ShieldApproval) -> ApprovalRequest[ShieldApproval]:
+    """Put an approval that came over the wire into the presenter's terms."""
+    return ApprovalRequest(
+        request_id=f"{approval.event.container} {approval.event.target}",
+        subject=approval,
+        revision=approval.revision,
+        state=ApprovalState(approval.state),
+        action=approval.action,
+        detail=approval.detail,
+        reports=approval.reports,
+    )
 
-    ``dossier`` is captured at block time and reused when
-    ``verdict_applied`` lands so the resolved popup carries the same
-    identity the operator just clicked on, regardless of whether the
-    hub has since received a renamed-task event for the same container.
-    """
 
-    notification_id: int
-    container: str
-    request_id: str
-    target: str
-    """Domain if the reader cached one, else the destination IP.
-
-    Serves as the verdict subject, the dedup key, and the resolved-title
-    string — varlink's ``Verdict`` call carries it as ``dest`` (the hub
-    dispatches to shield on shape: bare IP vs. dotted domain).
-    """
-    dossier: Dossier = field(default_factory=dict)
-    count: int = 1
-    first_seen: str = ""
+def _approval_prompt(approval: ShieldApproval) -> ApprovalPrompt:
+    """Word an approval: who tried to connect where, and what a verdict covers."""
+    event = approval.event
+    protocol = _PROTO_NAMES.get(event.proto, str(event.proto))
+    return ApprovalPrompt(
+        title=event.target,
+        body=f"{_identity_line(event.dossier, event.container)}\n"
+        f"Tried {protocol} port {event.port}; a verdict covers every port.",
+        heading="Blocked",
+        container_id=event.container,
+        **_notify_kwargs(event.dossier),
+    )
 
 
 class EventSubscriber:
-    """Bridge clearance-hub events into desktop notifications.
+    """Bridge one clearance hub into desktop notifications.
 
-    Owns the presentation-layer state a rendering client needs: live-block
-    dedup keyed on ``(container, target)``, the tracked ``ShieldDown``
-    popup per container so ``ShieldUp`` can retire it, and verdict routing
-    through notifier action callbacks.
+    Owns the presentation-layer state a rendering client needs: the
+    [`ApprovalPresenter`][terok_clearance.ApprovalPresenter] with one popup per
+    approval, and the tracked ``ShieldDown`` popup per container so
+    ``ShieldUp`` can retire it.  A subscriber is started and stopped once.
 
     Args:
         notifier: Desktop notification backend (any ``Notifier`` works).
@@ -261,10 +230,12 @@ class EventSubscriber:
             interactive subset ``{blocked, verdict}`` so passive
             shield/container popups don't overrun the operator's
             tray.  Lifecycle hook dispatch
-            (``_dispatch_lifecycle``) and pending-state cleanup remain
-            unconditional — the gate fires only on the ``notify()``
-            call itself, so an embedded consumer's lifecycle callbacks
-            keep firing regardless of which categories are silenced.
+            (``_dispatch_lifecycle``) remains unconditional — the gate
+            fires only on the ``notify()`` call itself, so an embedded
+            consumer's lifecycle callbacks keep firing regardless of
+            which categories are silenced.  A verdict without a
+            confirmation belongs to ``blocked`` and shows even when
+            ``verdict`` is off.
     """
 
     def __init__(
@@ -283,13 +254,20 @@ class EventSubscriber:
             if enabled_categories is None
             else frozenset(enabled_categories) & ALL_NOTIFY_CATEGORIES
         )
-        # request_id → pending block + its notification.
-        self._pending: dict[str, _PendingBlock] = {}
+        self._approvals: ApprovalSnapshot[ShieldApproval] = ApprovalSnapshot(())
+        self._presenter = ApprovalPresenter(
+            notifier,
+            describe=_approval_prompt,
+            decide=lambda request, action: self._client.decide(request.subject, action),
+            notify_applied=NOTIFY_VERDICT in self._enabled_categories,
+        )
         # container → notification_id of the active ShieldDown popup, so
         # ShieldUp can close the matching one before firing its brief
         # confirmation.  A stale "Shield DOWN" popup after shield is back
-        # is a security hazard, not a benign leftover.
+        # is a security hazard, not a benign leftover.  The lock keeps the
+        # order of the events when the desktop is slow to return the ID.
         self._shield_down_notifs: dict[str, int] = {}
+        self._shield_down_lock = asyncio.Lock()
         # Background action / lifecycle tasks we spawn.
         self._tasks: set[asyncio.Task[None]] = set()
 
@@ -297,28 +275,26 @@ class EventSubscriber:
 
     async def start(self) -> None:
         """Connect to the clearance hub and begin rendering its event stream."""
-        await self._client.start(self._on_event)
+        show_approvals = NOTIFY_BLOCKED in self._enabled_categories
+        await self._client.start(
+            self._on_event, on_approvals=self._on_approvals if show_approvals else None
+        )
         _log.info("clearance subscriber online")
 
     async def stop(self) -> None:
-        """Drain pending tasks and close the transport.
+        """Take the prompts off the screen, close the transport and drain pending tasks.
 
-        Closes the client first so no new handler tasks are scheduled,
-        then awaits the currently-tracked tasks to settle (with their
-        own ``CancelledError`` suppressed).  A bare ``sleep(0)`` would
-        yield only one loop turn — not enough for cancellation to
-        propagate through chained awaits — and ``tasks.clear()`` on its
-        own would drop references to tasks still writing to handles we
-        then close.
+        The prompts go first, so that nobody answers one that can no longer
+        send the verdict.  The client goes before the tasks, so that no new
+        ones are scheduled while they are awaited.
         """
+        await self._presenter.close()
+        await self._client.stop()
         tasks = list(self._tasks)
         for task in tasks:
             task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         self._tasks.clear()
-        await self._client.stop()
-        self._pending.clear()
         self._shield_down_notifs.clear()
 
     def poke_reconnect(self) -> None:
@@ -360,26 +336,14 @@ class EventSubscriber:
         """
         dossier = event.dossier
         enabled = self._enabled_categories
-        if event.type == "connection_blocked":
-            if NOTIFY_BLOCKED in enabled:
-                await self._handle_connection_blocked(event, dossier)
-        elif event.type == "verdict_applied":
-            if NOTIFY_VERDICT in enabled:
-                await self._handle_verdict_applied(event)
-            else:
-                # Drop the pending entry even when no resolution popup is
-                # rendered, so the in-memory dict doesn't grow unbounded.
-                self._pending.pop(event.request_id, None)
-        elif event.type == "container_started":
+        if event.type == "container_started":
             _log.info("Container started: %s", event.container)
             if NOTIFY_CONTAINER_STARTED in enabled:
                 self._dispatch(self._notify_container_started(event.container, dossier))
             self._dispatch_lifecycle("on_container_started", event.container)
         elif event.type == "container_exited":
             _log.info("Container exited: %s (reason=%s)", event.container, event.reason)
-            # Pending purge is a state-cleanup concern, not a popup —
-            # always run it regardless of category gating.
-            self._dispatch(self._handle_container_exited(event.container))
+            self._dispatch(self._close_stale_shield_down(event.container))
             if NOTIFY_CONTAINER_EXITED in enabled:
                 self._dispatch(
                     self._notify_container_exited(event.container, event.reason, dossier)
@@ -399,7 +363,6 @@ class EventSubscriber:
         elif event.type in {"shield_down", "shield_disengaged"}:
             allow_all = event.type == "shield_disengaged"
             _log.info("Shield down: %s (allow_all=%s)", event.container, allow_all)
-            self._dispatch(self._handle_shield_down(event.container))
             if NOTIFY_SHIELD_DOWN in enabled:
                 self._dispatch(
                     self._notify_shield_down(event.container, dossier, allow_all=allow_all)
@@ -409,154 +372,17 @@ class EventSubscriber:
                 event.container,
             )
 
-    # ── connection_blocked / verdict_applied handlers ─────────────────
+    # ── approvals ─────────────────────────────────────────────────────
 
-    async def _handle_connection_blocked(self, event: ClearanceEvent, dossier: Dossier) -> None:
-        """Prompt the operator to allow or deny a newly-blocked connection.
-
-        A live prompt for the same ``(container, target)`` is reused
-        instead of stacked — one decision, one target, one popup — and
-        the verdict routes to the latest ``request_id`` because that's
-        what the shield is blocking right now.
-
-        ``dossier`` arrives pre-sanitised from the hub's wire-format
-        boundary; every downstream helper can interpolate it directly.
-        """
-        target = event.domain or event.dest
-        if not target:
-            _log.warning(
-                "Dropping connection_blocked with empty dest and domain [%s]",
-                event.request_id,
+    async def _on_approvals(self, approvals: list[ShieldApproval] | None) -> None:
+        """Show what the hub asks now; without a hub, keep its last approvals without buttons."""
+        if approvals is None:
+            self._approvals = replace(
+                self._approvals, available=False, reason="No connection to the clearance hub"
             )
-            return
-        proto_name = _PROTO_NAMES.get(event.proto, str(event.proto))
-        _log.info(
-            "Blocked: %s:%d/%s (%s) [%s]",
-            target,
-            event.port,
-            proto_name,
-            event.container,
-            event.request_id,
-        )
-
-        prior = self._live_block_on(event.container, target)
-        count = prior.count + 1 if prior else 1
-        first_seen = prior.first_seen if prior else _wallclock_hhmmss()
-
-        nid = await self._notifier.notify(
-            f"Blocked: {target}:{event.port}",
-            _blocked_body(dossier, event.container, proto_name, count, first_seen),
-            actions=[(a, a.capitalize()) for a in VERDICT_ACTIONS],
-            hints=_HINT_BLOCK_PENDING,
-            timeout_ms=0,
-            replaces_id=prior.notification_id if prior else 0,
-            container_id=event.container,
-            **_notify_kwargs(dossier),
-        )
-        # A raising notify() must leave the prior record intact so the
-        # lifecycle handlers keep a handle on the orphan popup.
-        if prior is not None:
-            self._pending.pop(prior.request_id, None)
-        self._pending[event.request_id] = _PendingBlock(
-            notification_id=nid,
-            container=event.container,
-            request_id=event.request_id,
-            target=target,
-            dossier=dossier,
-            count=count,
-            first_seen=first_seen,
-        )
-        await self._notifier.on_action(
-            nid,
-            lambda action: self._dispatch(
-                self._send_verdict(event.container, event.request_id, target, action)
-            ),
-        )
-
-    def _live_block_on(self, container: str, target: str) -> _PendingBlock | None:
-        """The pending block awaiting a verdict on this target, if any."""
-        for pending in self._pending.values():
-            if pending.container == container and pending.target == target:
-                return pending
-        return None
-
-    async def _handle_verdict_applied(self, event: ClearanceEvent) -> None:
-        """Replace the pending notification in place with the verdict outcome.
-
-        A failed verdict's body adds the hub's ``reason``, which is what
-        ``terok-shield`` said on stderr.  This matters most when the security
-        tier refuses an Allow.  Shield's line then says a ``shield.override``
-        is the only way through.  Without it, the operator gets a red "Allow
-        failed" with no explanation.  The text was sanitised by the hub
-        before fan-out, like every other event field.
-        """
-        pending = self._pending.pop(event.request_id, None)
-        if pending is None:
-            return
-        dossier = pending.dossier
-        body = _identity_line(dossier, pending.container)
-        success_titles = {"allow": "Allowed", "deny": "Denied"}
-        failure_titles = {"allow": "Allow failed", "deny": "Deny failed"}
-        if event.ok:
-            title = f"{success_titles.get(event.action, event.action.title())}: {pending.target}"
-            hints = _HINT_CONFIRMATION
         else:
-            title = (
-                f"{failure_titles.get(event.action, event.action.title() + ' failed')}: "
-                f"{pending.target}"
-            )
-            hints = _HINT_SECURITY_ALERT
-            if event.reason:
-                body = f"{body}\n{event.reason}"
-        if event.container != pending.container:
-            _log.warning(
-                "verdict_applied container mismatch for %s: event=%s pending=%s",
-                event.request_id,
-                event.container,
-                pending.container,
-            )
-        await self._notifier.notify(
-            title,
-            body,
-            replaces_id=pending.notification_id,
-            hints=hints,
-            timeout_ms=-1,
-            container_id=pending.container,
-            **_notify_kwargs(dossier),
-        )
-
-    # ── shield_down / container_exited cleanup ────────────────────────
-
-    async def _handle_shield_down(self, container: str) -> None:
-        """Close pending block notifications for *container* — shield is off."""
-        await self._purge_container(container)
-
-    async def _handle_container_exited(self, container: str) -> None:
-        """Clean pending blocks + any live ShieldDown popup when a container dies."""
-        await self._purge_container(container)
-        if (down_nid := self._shield_down_notifs.pop(container, None)) is not None:
-            try:
-                await self._notifier.close(down_nid)
-            except Exception:
-                _log.exception(
-                    "Failed to close stale ShieldDown notification %d for %s",
-                    down_nid,
-                    container,
-                )
-
-    async def _purge_container(self, container: str) -> None:
-        """Drop every pending block for *container* and close its popups."""
-        stale = [pending for pending in self._pending.values() if pending.container == container]
-        for pending in stale:
-            self._pending.pop(pending.request_id, None)
-            try:
-                await self._notifier.close(pending.notification_id)
-            except Exception:
-                _log.exception(
-                    "Failed to close stale notification %d for %s",
-                    pending.notification_id,
-                    container,
-                )
+            self._approvals = ApprovalSnapshot(tuple(map(_approval_request, approvals)))
+        self._presenter.update(self._approvals)
 
     # ── shield state / lifecycle popups ───────────────────────────────
 
@@ -571,17 +397,16 @@ class EventSubscriber:
         else:
             title = f"Shield down: {label}"
             body = "Outbound firewall bypassed — allowlist is not enforced."
-        replaces_id = self._shield_down_notifs.get(container, 0)
-        nid = await self._notifier.notify(
-            title,
-            body,
-            hints=_HINT_SECURITY_ALERT,
-            timeout_ms=-1,
-            replaces_id=replaces_id,
-            container_id=container,
-            **_notify_kwargs(dossier),
-        )
-        self._shield_down_notifs[container] = nid
+        async with self._shield_down_lock:
+            self._shield_down_notifs[container] = await self._notifier.notify(
+                title,
+                body,
+                hints=_HINT_SECURITY_ALERT,
+                timeout_ms=-1,
+                replaces_id=self._shield_down_notifs.get(container, 0),
+                container_id=container,
+                **_notify_kwargs(dossier),
+            )
 
     async def _close_stale_shield_down(self, container: str) -> None:
         """Close any tracked ShieldDown popup for *container* — security cleanup.
@@ -589,13 +414,15 @@ class EventSubscriber:
         Runs unconditionally on every ``shield_up`` event, even when the
         operator has the ``NOTIFY_SHIELD_UP`` confirmation popup
         disabled: a "Shield DOWN" alert that lingers after shield is
-        back up is a security hazard the user must not see.
+        back up is a security hazard the user must not see.  A container
+        that has exited leaves no alert behind either.
         """
-        if (down_nid := self._shield_down_notifs.pop(container, None)) is not None:
-            try:
-                await self._notifier.close(down_nid)
-            except Exception:
-                _log.exception("Failed to close stale ShieldDown notification %d", down_nid)
+        async with self._shield_down_lock:
+            if (down_nid := self._shield_down_notifs.pop(container, None)) is not None:
+                try:
+                    await self._notifier.close(down_nid)
+                except Exception:
+                    _log.exception("Failed to close stale ShieldDown notification %d", down_nid)
 
     async def _notify_shield_up(self, container: str, dossier: Dossier) -> None:
         """Post a brief ``Shield up`` confirmation popup."""
@@ -632,18 +459,6 @@ class EventSubscriber:
             container_id=container,
             **_notify_kwargs(dossier),
         )
-
-    # ── verdict routing ───────────────────────────────────────────────
-
-    async def _send_verdict(
-        self, container: str, request_id: str, target: str, action: str
-    ) -> None:
-        """Fire a verdict via the hub's varlink RPC channel."""
-        _log.info("Sending verdict: %s / %s (%s) → %s", container, request_id, target, action)
-        try:
-            await self._client.verdict(container, request_id, target, action)
-        except Exception:
-            _log.exception("Failed to send verdict for %s", request_id)
 
     # ── Internal helpers ──────────────────────────────────────────────
 

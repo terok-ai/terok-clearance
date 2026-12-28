@@ -5,66 +5,107 @@
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
+import os
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 
+from terok_clearance.verdict import server
+from terok_clearance.verdict.interface import VerdictRefused
 from terok_clearance.verdict.server import run_shield
 
 from .conftest import CONTAINER, DOMAIN
 
 
+@pytest.fixture
+def shield(tmp_path: Path) -> Callable[[str], str]:
+    """Write a stand-in for ``terok-shield`` that runs the given shell lines."""
+
+    def write(script: str) -> str:
+        binary = tmp_path / "terok-shield"
+        binary.write_text(f"#!/bin/sh\n{script}\n")
+        binary.chmod(0o700)
+        return str(binary)
+
+    return write
+
+
 @pytest.mark.asyncio
 async def test_missing_shield_binary() -> None:
-    """``None`` binary path short-circuits to ``(False, reason)``."""
-    ok, msg = await run_shield(None, CONTAINER, DOMAIN, "allow")
-    assert ok is False
-    assert "terok-shield" in msg
+    """Without a ``terok-shield`` nothing changes, and the reason names what is missing."""
+    with pytest.raises(VerdictRefused, match="terok-shield not found"):
+        await run_shield(None, CONTAINER, DOMAIN, "allow")
 
 
 @pytest.mark.asyncio
-async def test_success_returns_ok() -> None:
-    proc = AsyncMock()
-    proc.communicate = AsyncMock(return_value=(b"", b""))
-    proc.returncode = 0
-    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
-        ok, msg = await run_shield("/bin/true", CONTAINER, DOMAIN, "allow")
-    assert ok is True
-    assert msg == ""
+async def test_spawn_oserror_is_a_refusal(tmp_path: Path) -> None:
+    """A binary that cannot be started changes nothing."""
+    with pytest.raises(VerdictRefused, match="spawn failed: .*No such file"):
+        await run_shield(str(tmp_path / "gone"), CONTAINER, DOMAIN, "allow")
 
 
 @pytest.mark.asyncio
-async def test_nonzero_exit_returns_stderr_snippet() -> None:
-    proc = AsyncMock()
-    proc.communicate = AsyncMock(return_value=(b"", b"boom\n"))
-    proc.returncode = 1
-    with patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)):
-        ok, msg = await run_shield("/bin/true", CONTAINER, DOMAIN, "allow")
+async def test_success_returns_ok(shield: Callable[[str], str], tmp_path: Path) -> None:
+    """Exit status 0 confirms the verdict, which shield gets as action, container, destination."""
+    binary = shield('echo "$@" > "$0.args"')
+    assert await run_shield(binary, CONTAINER, DOMAIN, "allow") == (True, "")
+    assert (tmp_path / "terok-shield.args").read_text() == f"allow {CONTAINER} {DOMAIN}\n"
+
+
+@pytest.mark.asyncio
+async def test_exit_status_3_is_a_refusal(shield: Callable[[str], str]) -> None:
+    """Shield says with status 3 that it changed nothing, and on stderr why."""
+    with pytest.raises(VerdictRefused, match="^use a shield.override$"):
+        await run_shield(
+            shield("echo use a shield.override >&2; exit 3"), CONTAINER, DOMAIN, "allow"
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["exit 1", "kill -9 $$"])
+async def test_nonzero_exit_returns_stderr_snippet(shield: Callable[[str], str], end: str) -> None:
+    """After any other failure, or a crash, nobody knows what shield did."""
+    ok, msg = await run_shield(shield(f"echo boom >&2; {end}"), CONTAINER, DOMAIN, "allow")
     assert ok is False
     assert msg == "boom"
 
 
 @pytest.mark.asyncio
-async def test_timeout_kills_process() -> None:
-    proc = AsyncMock()
-    proc.communicate = AsyncMock(side_effect=TimeoutError)
-    proc.kill = MagicMock()
-    with (
-        patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
-        patch("asyncio.wait_for", AsyncMock(side_effect=TimeoutError)),
-    ):
-        ok, msg = await run_shield("/bin/true", CONTAINER, DOMAIN, "allow")
+async def test_timeout_kills_process(
+    shield: Callable[[str], str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A shield that does not end in time is stopped, and its verdict is not confirmed."""
+    monkeypatch.setattr(server, "_SHIELD_CLI_TIMEOUT_S", 0.2)
+    binary = shield('echo $$ > "$0.pid"; exec sleep 5')
+
+    ok, msg = await run_shield(binary, CONTAINER, DOMAIN, "allow")
+
     assert ok is False
     assert "timed out" in msg
-    proc.kill.assert_called_once()
+    with pytest.raises(ProcessLookupError):
+        os.kill(int((tmp_path / "terok-shield.pid").read_text()), 0)
 
 
 @pytest.mark.asyncio
-async def test_spawn_oserror_soft_fails() -> None:
-    with patch(
-        "asyncio.create_subprocess_exec",
-        AsyncMock(side_effect=OSError("exec failed")),
-    ):
-        ok, msg = await run_shield("/bin/true", CONTAINER, DOMAIN, "allow")
+@pytest.mark.parametrize("command", ["sleep 1; true", "setsid sleep 1 & sleep 1"])
+async def test_timeout_does_not_wait_for_children_of_shield(
+    shield: Callable[[str], str], monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    """The time limit holds although a command that shield started still has its stderr open."""
+    monkeypatch.setattr(server, "_SHIELD_CLI_TIMEOUT_S", 0.1)
+    async with asyncio.timeout(0.5):
+        ok, _ = await run_shield(shield(command), CONTAINER, DOMAIN, "allow")
     assert ok is False
-    assert "spawn failed" in msg
+
+
+@pytest.mark.asyncio
+async def test_the_end_of_shield_decides(shield: Callable[[str], str]) -> None:
+    """What shield leaves behind neither holds up its answer nor turns it into a timeout."""
+    leaves_a_child = "sleep 1 & echo words >&2; exit"
+    async with asyncio.timeout(0.5):
+        confirmed = await run_shield(shield(f"{leaves_a_child} 0"), CONTAINER, DOMAIN, "allow")
+        with pytest.raises(VerdictRefused, match="^words$"):
+            await run_shield(shield(f"{leaves_a_child} 3"), CONTAINER, DOMAIN, "allow")
+    assert confirmed == (True, "words")

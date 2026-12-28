@@ -1,21 +1,19 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Tests for the varlink interface + event/error types in ``_wire``."""
+"""Tests for the varlink interface + event/error types in ``wire.interface``."""
 
 from __future__ import annotations
 
 import pytest
 
 from terok_clearance.domain.events import ClearanceEvent
-from terok_clearance.wire.errors import (
-    InvalidAction,
-    ShieldCliFailed,
+from terok_clearance.wire.interface import (
+    CLEARANCE_INTERFACE_NAME,
+    Clearance1Interface,
+    DecisionRefused,
     UnknownContainer,
-    UnknownRequest,
-    VerdictTupleMismatch,
 )
-from terok_clearance.wire.interface import CLEARANCE_INTERFACE_NAME, Clearance1Interface
 
 from .conftest import CONTAINER_NAME, CONTAINER_SHORT_ID
 
@@ -78,29 +76,9 @@ class TestTypedErrors:
         ("cls", "kwargs", "expected_name"),
         [
             (
-                UnknownRequest,
-                {"request_id": "c1:1"},
-                f"{CLEARANCE_INTERFACE_NAME}.UnknownRequest",
-            ),
-            (
-                InvalidAction,
-                {"action": "maybe"},
-                f"{CLEARANCE_INTERFACE_NAME}.InvalidAction",
-            ),
-            (
-                VerdictTupleMismatch,
-                {
-                    "expected_container": "c1",
-                    "expected_dest": "1.1.1.1",
-                    "got_container": "c2",
-                    "got_dest": "2.2.2.2",
-                },
-                f"{CLEARANCE_INTERFACE_NAME}.VerdictTupleMismatch",
-            ),
-            (
-                ShieldCliFailed,
-                {"action": "allow", "stderr": "nft lock"},
-                f"{CLEARANCE_INTERFACE_NAME}.ShieldCliFailed",
+                DecisionRefused,
+                {"reason": "The request is no longer open"},
+                f"{CLEARANCE_INTERFACE_NAME}.DecisionRefused",
             ),
             (
                 UnknownContainer,
@@ -121,25 +99,25 @@ class TestTypedErrors:
 
 
 class TestInterfaceShape:
-    """Ensure the interface class keeps the methods varlinkctl expects."""
+    """Ensure the interface keeps the methods and types varlinkctl expects."""
 
     def test_interface_name(self) -> None:
         """The class attaches the well-known ``org.terok.Clearance1`` name."""
         assert Clearance1Interface.name == CLEARANCE_INTERFACE_NAME
 
-    def test_interface_has_subscribe_and_verdict(self) -> None:
-        """Every RPC method survives the decorator pass as a callable."""
-        assert callable(Clearance1Interface.Subscribe)
-        assert callable(Clearance1Interface.Verdict)
-        assert callable(Clearance1Interface.SetMute)
-        assert callable(Clearance1Interface.Mutes)
-
-    def test_set_mute_renders_in_the_idl(self) -> None:
-        """``varlinkctl`` introspection shows the mute method with its real types."""
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "method WatchApprovals() -> (approvals: []ShieldApproval)",
+            "method Decide(revision: string, action: string) -> (ok: bool, detail: string)",
+            "method Subscribe() -> (event: ClearanceEvent)",
+            "method SetMute(container: string, muted: bool) -> (muted: bool)",
+            "method Mutes() -> (containers: []string)",
+            "type ShieldApproval (event: ClearanceEvent, revision: string, state: string,"
+            " action: string, detail: string, reports: int)",
+        ],
+    )
+    def test_the_idl_describes_the_interface(self, line: str) -> None:
+        """``varlinkctl`` introspection shows every method and type with its real fields."""
         idl = Clearance1Interface.render_interface_description(comments=False)
-        assert "method SetMute(container: string, muted: bool) -> (muted: bool)" in idl
-
-    def test_mutes_renders_as_a_string_list(self) -> None:
-        """The read-back is a plain list of container keys, not a foreign object."""
-        idl = Clearance1Interface.render_interface_description(comments=False)
-        assert "method Mutes() -> (containers: []string)" in idl
+        assert line in idl.splitlines()

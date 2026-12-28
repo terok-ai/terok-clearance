@@ -3,23 +3,24 @@
 
 """Tests for [`EventSubscriber`][terok_clearance.EventSubscriber] — the notification-rendering layer.
 
-Exercises the dispatch + state machine in isolation by mocking the
+Exercises the dispatch in isolation by mocking the
 [`ClearanceClient`][terok_clearance.ClearanceClient] transport.  Real varlink round-trips live in
-``test_client.py``; here we feed [`ClearanceEvent`][terok_clearance.ClearanceEvent] instances
-straight into `EventSubscriber._on_event` and inspect the
-notifier it drives.
+``test_client.py``; here we feed events and approvals straight into the
+callbacks that the client gets, and inspect the notifier they drive.  What
+becomes of an approval after it is shown is tested in
+``test_approval_presenter.py``.
 """
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from terok_clearance.client.subscriber import (
-    _HINT_BLOCK_PENDING,
     _HINT_CONFIRMATION,
     _HINT_LIFECYCLE,
     _HINT_SECURITY_ALERT,
@@ -29,12 +30,21 @@ from terok_clearance.client.subscriber import (
     NOTIFY_SHIELD_DOWN,
     NOTIFY_VERDICT,
     EventSubscriber,
-    _identity_line,
 )
+from terok_clearance.domain.approvals import DecisionOutcome
 from terok_clearance.domain.events import ClearanceEvent
+from terok_clearance.notifications.callback import CallbackNotifier, Notification
+from terok_clearance.wire.interface import ShieldApproval
 from terok_clearance.wire.sanitize import sanitize
 
-from .conftest import CONTAINER, DEST_IP, DOMAIN, TIER_REFUSAL_ADVICE, TIER_REFUSAL_STDERR
+from .conftest import (
+    CONTAINER,
+    DEST_IP,
+    DOMAIN,
+    TIER_REFUSAL_ADVICE,
+    TIER_REFUSAL_STDERR,
+    settled,
+)
 
 # ── Fixtures ──────────────────────────────────────────────────────────
 
@@ -55,7 +65,6 @@ def subscriber(mock_notifier: AsyncMock) -> EventSubscriber:
     client = MagicMock()
     client.start = AsyncMock()
     client.stop = AsyncMock()
-    client.verdict = AsyncMock(return_value=True)
     return EventSubscriber(mock_notifier, client=client)
 
 
@@ -82,180 +91,110 @@ def _blocked(
     )
 
 
-# ── connection_blocked ────────────────────────────────────────────────
+async def _present(subscriber: EventSubscriber, *events: ClearanceEvent, **state: str) -> None:
+    """Have the hub list an approval for each of *events*, and wait for the notifications."""
+    await subscriber._on_approvals(
+        [ShieldApproval(event, revision=f"for {event.request_id}", **state) for event in events]
+    )
+    await settled()
 
 
-class TestConnectionBlocked:
-    """First-block rendering and its per-event side effects."""
+# ── approvals ─────────────────────────────────────────────────────────
 
-    @pytest.mark.asyncio
-    async def test_first_block_fires_a_prompt(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
+
+@pytest.fixture
+def popups() -> dict[int, Notification]:
+    """What the operator sees now, by notification ID."""
+    return {}
+
+
+@pytest.fixture
+def clickable(popups: dict[int, Notification]) -> CallbackNotifier:
+    """A notifier that keeps *popups* up to date and lets a test press the buttons."""
+    return CallbackNotifier(
+        lambda popup: popups.update({popup.nid: popup}), on_close=lambda nid: popups.pop(nid, None)
+    )
+
+
+@pytest.fixture
+def hub() -> MagicMock:
+    """The client side of a hub that confirms every verdict."""
+    return MagicMock(
+        start=AsyncMock(),
+        stop=AsyncMock(),
+        decide=AsyncMock(return_value=DecisionOutcome(True)),
+    )
+
+
+class TestApprovals:
+    """The approvals of a hub become prompts, and the answers go back to it."""
+
+    async def test_block_fires_a_prompt(
+        self, hub: MagicMock, clickable: CallbackNotifier, popups: dict[int, Notification]
     ) -> None:
-        """Summary + body + hints match the spec for a brand-new block."""
-        await subscriber._on_event(_blocked())
-        mock_notifier.notify.assert_awaited_once()
-        call = mock_notifier.notify.await_args
-        assert call.args[0] == f"Blocked: {DOMAIN}:443"
-        assert "TCP" in call.args[1]
-        assert call.kwargs["hints"] is _HINT_BLOCK_PENDING
-        assert call.kwargs["timeout_ms"] == 0
-        # No replaces_id on the first block (freedesktop spec: 0 = fresh).
-        assert call.kwargs.get("replaces_id", 0) == 0
+        """The prompt names the destination, the task, the protocol, the port and the scope."""
+        subscriber = EventSubscriber(clickable, client=hub)
+        dossier = {"project": "p", "task": "t", "name": "build", "container_name": "worker"}
+        await _present(subscriber, _blocked(dossier=dossier), _blocked("2", domain="", proto=17))
+        named, bare = popups.values()
+        assert named.summary == f"Blocked: {DOMAIN}"
+        assert named.body == ("Task: p/t · build\nTried TCP port 443; a verdict covers every port.")
+        assert (named.container_id, named.container_name) == (CONTAINER, "worker")
+        assert bare.summary == f"Blocked: {DEST_IP}"
+        assert "UDP" in bare.body
 
-    @pytest.mark.asyncio
-    async def test_first_block_records_pending_state(self, subscriber: EventSubscriber) -> None:
-        await subscriber._on_event(_blocked())
-        assert f"{CONTAINER}:1" in subscriber._pending
-
-    @pytest.mark.asyncio
-    async def test_empty_target_event_is_dropped(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
+    async def test_the_verdict_goes_to_the_hub_with_the_approval_that_was_shown(
+        self, hub: MagicMock, clickable: CallbackNotifier, popups: dict[int, Notification]
     ) -> None:
-        """Malformed event (empty dest AND domain) produces no notification."""
-        await subscriber._on_event(_blocked(dest="", domain=""))
-        mock_notifier.notify.assert_not_called()
+        """Each prompt answers for its own approval, and shows that the hub confirmed it."""
+        subscriber = EventSubscriber(clickable, client=hub)
+        shown = [ShieldApproval(_blocked(domain=name), revision=name) for name in (DOMAIN, "")]
+        await subscriber._on_approvals(shown)
+        await settled()
+        clickable.invoke_action(max(popups), "allow")
+        await settled()
+        hub.decide.assert_awaited_once_with(shown[1], "allow")
+        assert [popup.state for popup in popups.values()] == ["pending", "allowed"]
 
-    @pytest.mark.asyncio
-    async def test_second_block_same_target_reuses_notification(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
+    async def test_refusal_says_why(
+        self, hub: MagicMock, clickable: CallbackNotifier, popups: dict[int, Notification]
     ) -> None:
-        """A repeat block for the same (container, target) updates the live popup."""
-        await subscriber._on_event(_blocked(f"{CONTAINER}:1"))
-        await subscriber._on_event(_blocked(f"{CONTAINER}:2"))
-        assert mock_notifier.notify.await_count == 2
-        second = mock_notifier.notify.await_args_list[1]
-        assert second.kwargs["replaces_id"] == 42
-        assert "Blocked 2 times since" in second.args[1]
-        # Only the latest request_id survives in _pending.
-        assert f"{CONTAINER}:1" not in subscriber._pending
-        assert f"{CONTAINER}:2" in subscriber._pending
+        """Shield's words stand in the prompt that is open again: the operator's next step."""
+        subscriber = EventSubscriber(clickable, client=hub)
+        await _present(subscriber, _blocked(), detail=sanitize(TIER_REFUSAL_STDERR))
+        (popup,) = popups.values()
+        assert TIER_REFUSAL_ADVICE in popup.body
+        assert popup.actions
 
-    @pytest.mark.asyncio
-    async def test_different_target_creates_distinct_popup(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
+    async def test_losing_the_hub_keeps_the_prompts_without_buttons(
+        self, hub: MagicMock, clickable: CallbackNotifier, popups: dict[int, Notification]
     ) -> None:
-        """Blocks on distinct domains never dedup."""
-        await subscriber._on_event(_blocked(f"{CONTAINER}:1", domain="a.example.net"))
-        await subscriber._on_event(_blocked(f"{CONTAINER}:2", domain="b.example.net"))
-        # Both get fresh notifications (replaces_id==0 on both).
-        assert mock_notifier.notify.await_count == 2
-        for call in mock_notifier.notify.await_args_list:
-            assert call.kwargs.get("replaces_id", 0) == 0
+        """The operator still sees what was asked, and that nobody takes an answer now."""
+        subscriber = EventSubscriber(clickable, client=hub)
+        await _present(subscriber, _blocked())
+        await subscriber._on_approvals(None)
+        await settled()
+        (popup,) = popups.values()
+        assert popup.summary == f"Blocked: {DOMAIN}"
+        assert "No connection to the clearance hub" in popup.body
+        assert not popup.actions
+        await _present(subscriber, _blocked())
+        (popup,) = popups.values()
+        assert popup.actions
 
-
-# ── verdict_applied ───────────────────────────────────────────────────
-
-
-class TestVerdictApplied:
-    """Outcome rendering + in-place replacement via replaces_id."""
-
-    @pytest.mark.asyncio
-    async def test_success_renders_confirmation(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
+    async def test_stop_clears_the_screen(
+        self, hub: MagicMock, clickable: CallbackNotifier, popups: dict[int, Notification]
     ) -> None:
-        await subscriber._on_event(_blocked())
-        mock_notifier.notify.reset_mock()
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id=f"{CONTAINER}:1",
-                action="allow",
-                ok=True,
-            )
-        )
-        call = mock_notifier.notify.await_args
-        assert call.args[0] == f"Allowed: {DOMAIN}"
-        assert call.kwargs["hints"] is _HINT_CONFIRMATION
-        assert call.kwargs["replaces_id"] == 42
-        # Pending entry released on verdict.
-        assert f"{CONTAINER}:1" not in subscriber._pending
-
-    @pytest.mark.asyncio
-    async def test_failure_renders_security_alert(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """ok=false flips to critical hints + 'failed' verb."""
-        await subscriber._on_event(_blocked())
-        mock_notifier.notify.reset_mock()
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id=f"{CONTAINER}:1",
-                action="allow",
-                ok=False,
-            )
-        )
-        call = mock_notifier.notify.await_args
-        assert call.args[0] == f"Allow failed: {DOMAIN}"
-        assert call.kwargs["hints"] is _HINT_SECURITY_ALERT
-
-    @staticmethod
-    async def _resolve(
-        subscriber: EventSubscriber, mock_notifier: AsyncMock, *, ok: bool, reason: str
-    ) -> str:
-        """Prompt, then resolve it with one verdict_applied; return the popup body."""
-        await subscriber._on_event(_blocked())
-        mock_notifier.notify.reset_mock()
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id=f"{CONTAINER}:1",
-                action="allow",
-                ok=ok,
-                reason=reason,
-            )
-        )
-        return mock_notifier.notify.await_args.args[1]
-
-    @pytest.mark.asyncio
-    async def test_failure_body_says_why(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """Shield's refusal sits under the identity line: the operator's next step."""
-        reason = sanitize(TIER_REFUSAL_STDERR)
-
-        body = await self._resolve(subscriber, mock_notifier, ok=False, reason=reason)
-
-        assert body.splitlines() == [_identity_line({}, CONTAINER), reason]
-        assert TIER_REFUSAL_ADVICE in body
-
-    @pytest.mark.asyncio
-    async def test_failure_without_a_reason_keeps_the_identity_body(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """A hub that predates ``reason`` still yields the familiar one-line body."""
-        body = await self._resolve(subscriber, mock_notifier, ok=False, reason="")
-
-        assert body == _identity_line({}, CONTAINER)
-
-    @pytest.mark.asyncio
-    async def test_success_shows_no_reason(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """A verdict that landed is confirmed, not explained."""
-        body = await self._resolve(subscriber, mock_notifier, ok=True, reason=TIER_REFUSAL_ADVICE)
-
-        assert body == _identity_line({}, CONTAINER)
-
-    @pytest.mark.asyncio
-    async def test_no_pending_is_silent(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """A verdict_applied for a request we didn't see produces no popup."""
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id="ghost:9",
-                action="allow",
-                ok=True,
-            )
-        )
-        mock_notifier.notify.assert_not_called()
+        """The prompts are gone when the transport closes, and no task is left after it."""
+        subscriber = EventSubscriber(clickable, client=hub)
+        await _present(subscriber, _blocked(), _blocked("2", domain=""))
+        assert len(popups) == 2
+        left_for_the_transport: list[int] = []
+        hub.stop.side_effect = lambda: left_for_the_transport.extend(popups)
+        await subscriber.stop()
+        hub.stop.assert_awaited_once()
+        assert not left_for_the_transport
+        assert asyncio.all_tasks() == {asyncio.current_task()}
 
 
 # ── shield_down / shield_up ───────────────────────────────────────────
@@ -312,17 +251,29 @@ class TestShieldState:
         assert len(confirmation) == 1
         assert confirmation[0].kwargs["hints"] is _HINT_CONFIRMATION
 
-    @pytest.mark.asyncio
-    async def test_shield_down_purges_pending_blocks(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """Bypass means in-flight prompts are stale; drop them."""
-        await subscriber._on_event(_blocked())
-        assert f"{CONTAINER}:1" in subscriber._pending
+    async def test_shield_up_retires_a_down_popup_that_is_still_being_shown(self) -> None:
+        """No "Shield down" alert is left once the shield is up, also on a slow desktop."""
+        alerts: dict[int, str] = {}
+        shows = asyncio.Event()
+
+        class Slow(CallbackNotifier):
+            """A desktop that shows nothing until *shows* is set."""
+
+            async def notify(self, summary: str, body: str = "", **fields: Any) -> int:
+                await shows.wait()
+                return await super().notify(summary, body, **fields)
+
+        notifier = Slow(
+            lambda popup: alerts.update({popup.nid: popup.summary}),
+            on_close=lambda nid: alerts.pop(nid, None),
+        )
+        subscriber = EventSubscriber(notifier, client=MagicMock())
         await subscriber._on_event(ClearanceEvent(type="shield_down", container=CONTAINER))
-        for _ in range(3):
-            await asyncio.sleep(0)
-        assert f"{CONTAINER}:1" not in subscriber._pending
+        await subscriber._on_event(ClearanceEvent(type="shield_up", container=CONTAINER))
+        await asyncio.sleep(0)
+        shows.set()
+        await settled()
+        assert list(alerts.values()) == [f"Shield up: {CONTAINER}"]
 
 
 # ── container lifecycle ───────────────────────────────────────────────
@@ -380,29 +331,6 @@ class TestContainerLifecycle:
         assert CONTAINER not in subscriber._shield_down_notifs
 
 
-# ── verdict routing ───────────────────────────────────────────────────
-
-
-class TestVerdictRouting:
-    """Action callback → ClearanceClient.verdict() dispatch."""
-
-    @pytest.mark.asyncio
-    async def test_action_callback_sends_verdict_via_client(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """Clicking Allow on a notification routes through the transport."""
-        await subscriber._on_event(_blocked())
-        # on_action registers a callback; pick it off the mock.
-        action_cb = mock_notifier.on_action.await_args.args[1]
-        action_cb("allow")
-        # Let the dispatched verdict coroutine run.
-        for _ in range(3):
-            await asyncio.sleep(0)
-        subscriber._client.verdict.assert_awaited_once_with(
-            CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow"
-        )
-
-
 # ── dossier rendering ────────────────────────────────────────────────
 
 
@@ -414,12 +342,12 @@ class TestDossierRendering:
         self, subscriber: EventSubscriber, mock_notifier: AsyncMock
     ) -> None:
         """A ``project + task + name`` dossier renders the task-aware body line."""
-        await subscriber._on_event(
-            _blocked(dossier={"project": "warp-core", "task": "t42", "name": "build"})
+        await _present(
+            subscriber, _blocked(dossier={"project": "warp-core", "task": "t42", "name": "build"})
         )
         call = mock_notifier.notify.await_args
-        assert "warp-core/t42" in call.args[1]
-        assert "build" in call.args[1]
+        assert "warp-core/t42" in call.kwargs["body"]
+        assert "build" in call.kwargs["body"]
         # The notifier kwargs reflect the same identity for downstream consumers.
         assert call.kwargs["project"] == "warp-core"
         assert call.kwargs["task_id"] == "t42"
@@ -430,20 +358,20 @@ class TestDossierRendering:
         self, subscriber: EventSubscriber, mock_notifier: AsyncMock
     ) -> None:
         """No orchestrator dossier → body labels the bare container ID."""
-        await subscriber._on_event(_blocked(dossier={}))
+        await _present(subscriber, _blocked(dossier={}))
         call = mock_notifier.notify.await_args
-        assert CONTAINER in call.args[1]
+        assert CONTAINER in call.kwargs["body"]
         # Body line is "Container: <id>" (no Task: prefix).
-        assert "Task:" not in call.args[1]
+        assert "Task:" not in call.kwargs["body"]
 
     @pytest.mark.asyncio
     async def test_container_name_only_dossier_renders_container_line(
         self, subscriber: EventSubscriber, mock_notifier: AsyncMock
     ) -> None:
         """A standalone container with only a ``name`` gets the Container: line."""
-        await subscriber._on_event(_blocked(dossier={"name": "alpine-7"}))
+        await _present(subscriber, _blocked(dossier={"name": "alpine-7"}))
         call = mock_notifier.notify.await_args
-        assert "Container: alpine-7" in call.args[1]
+        assert "Container: alpine-7" in call.kwargs["body"]
 
     @pytest.mark.asyncio
     async def test_subscriber_trusts_pre_sanitised_dossier(
@@ -457,35 +385,12 @@ class TestDossierRendering:
         ``test_hub.py`` for the boundary tests that exercise the
         producer-side transformation directly.
         """
-        await subscriber._on_event(
-            _blocked(dossier={"name": "alpine-7", "project": "p", "task": "t"})
+        await _present(
+            subscriber, _blocked(dossier={"name": "alpine-7", "project": "p", "task": "t"})
         )
         call = mock_notifier.notify.await_args
-        assert "alpine-7" in call.args[1]
+        assert "alpine-7" in call.kwargs["body"]
         assert call.kwargs["task_name"] == "alpine-7"
-
-    @pytest.mark.asyncio
-    async def test_verdict_uses_dossier_captured_at_block_time(
-        self, subscriber: EventSubscriber, mock_notifier: AsyncMock
-    ) -> None:
-        """Verdict popup reuses the block's dossier even if a later event differs."""
-        await subscriber._on_event(
-            _blocked(dossier={"project": "p", "task": "t", "name": "original"})
-        )
-        mock_notifier.notify.reset_mock()
-        await subscriber._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id=f"{CONTAINER}:1",
-                action="allow",
-                ok=True,
-                dossier={"project": "p", "task": "t", "name": "renamed"},  # ignored
-            )
-        )
-        call = mock_notifier.notify.await_args
-        assert "original" in call.args[1]
-        assert "renamed" not in call.args[1]
 
 
 # ── category gating ──────────────────────────────────────────────────
@@ -501,7 +406,6 @@ def filtered_subscriber_factory(
         client = MagicMock()
         client.start = AsyncMock()
         client.stop = AsyncMock()
-        client.verdict = AsyncMock(return_value=True)
         return EventSubscriber(mock_notifier, client=client, enabled_categories=categories)
 
     return _make
@@ -540,7 +444,6 @@ class TestEnabledCategories:
         """An operator who passes an empty set gets a fully muted notifier."""
         sub = filtered_subscriber_factory(set())
         for event in (
-            _blocked(),
             ClearanceEvent(type="container_started", container=CONTAINER),
             ClearanceEvent(type="container_exited", container=CONTAINER, reason="poststop"),
             ClearanceEvent(type="shield_up", container=CONTAINER),
@@ -551,40 +454,59 @@ class TestEnabledCategories:
             await asyncio.sleep(0)
         mock_notifier.notify.assert_not_called()
 
-    @pytest.mark.asyncio
-    async def test_blocked_disabled_skips_prompt_and_pending_state(
+    @pytest.mark.parametrize(
+        ("categories", "asked"), [({NOTIFY_BLOCKED}, True), ({NOTIFY_VERDICT}, False)]
+    )
+    async def test_only_the_blocked_category_asks_for_approvals(
         self,
         filtered_subscriber_factory: Callable[[set[str]], EventSubscriber],
-        mock_notifier: AsyncMock,
+        categories: set[str],
+        asked: bool,
     ) -> None:
-        """Without the ``blocked`` category there's no popup and nothing pending."""
-        sub = filtered_subscriber_factory({NOTIFY_VERDICT})
-        await sub._on_event(_blocked())
-        mock_notifier.notify.assert_not_called()
-        assert sub._pending == {}
+        """Without ``blocked`` the client opens no stream of approvals at all."""
+        sub = filtered_subscriber_factory(categories)
+        await sub.start()
+        on_approvals = sub._client.start.await_args.kwargs["on_approvals"]
+        assert (on_approvals is not None) == asked
 
-    @pytest.mark.asyncio
-    async def test_verdict_disabled_still_pops_pending_state(
+    @pytest.mark.parametrize(
+        ("state", "left"), [("applied", []), ("unknown", [f"Allow not confirmed: {DOMAIN}"])]
+    )
+    async def test_verdict_disabled_hides_only_confirmations(
         self,
-        filtered_subscriber_factory: Callable[[set[str]], EventSubscriber],
-        mock_notifier: AsyncMock,
+        hub: MagicMock,
+        clickable: CallbackNotifier,
+        popups: dict[int, Notification],
+        state: str,
+        left: list[str],
     ) -> None:
-        """Silenced verdict popups must still drain the pending dict — no leak."""
-        sub = filtered_subscriber_factory({NOTIFY_BLOCKED})
-        await sub._on_event(_blocked())
-        assert f"{CONTAINER}:1" in sub._pending
-        mock_notifier.notify.reset_mock()
-        await sub._on_event(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=CONTAINER,
-                request_id=f"{CONTAINER}:1",
-                action="allow",
-                ok=True,
-            )
+        """A confirmed verdict just takes the prompt away; a doubtful one belongs to ``blocked``."""
+        sub = EventSubscriber(clickable, client=hub, enabled_categories={NOTIFY_BLOCKED})
+        await _present(sub, _blocked())
+        await _present(sub, _blocked(), state=state, action="allow")
+        assert [popup.summary for popup in popups.values()] == left
+
+    @pytest.mark.parametrize(
+        ("event_type", "hook", "arguments"),
+        [
+            ("container_started", "on_container_started", (CONTAINER,)),
+            ("container_exited", "on_container_exited", (CONTAINER, "poststop")),
+            ("shield_up", "on_shield_up", (CONTAINER,)),
+            ("shield_down", "on_shield_down", (CONTAINER,)),
+            ("shield_disengaged", "on_shield_disengaged", (CONTAINER,)),
+        ],
+    )
+    async def test_lifecycle_hooks_fire_for_silenced_categories(
+        self, hub: MagicMock, event_type: str, hook: str, arguments: tuple[str, ...]
+    ) -> None:
+        """A frontend follows its containers whatever popups it has switched off."""
+        called = MagicMock()
+        sub = EventSubscriber(
+            CallbackNotifier(**{hook: called}), client=hub, enabled_categories=set()
         )
-        mock_notifier.notify.assert_not_called()
-        assert f"{CONTAINER}:1" not in sub._pending
+        await sub._on_event(ClearanceEvent(type=event_type, container=CONTAINER, reason="poststop"))
+        called.assert_called_once_with(*arguments)
+        await settled()
 
     @pytest.mark.asyncio
     async def test_lifecycle_categories_silence_passive_popups_individually(
@@ -627,25 +549,3 @@ class TestEnabledCategories:
         assert not any(
             c.args[0].startswith("Shield up:") for c in mock_notifier.notify.await_args_list
         )
-
-    @pytest.mark.asyncio
-    async def test_container_exit_purges_pending_even_when_lifecycle_disabled(
-        self,
-        filtered_subscriber_factory: Callable[[set[str]], EventSubscriber],
-        mock_notifier: AsyncMock,
-    ) -> None:
-        """Pending purge runs for state hygiene regardless of popup gating."""
-        sub = filtered_subscriber_factory({NOTIFY_BLOCKED})
-        await sub._on_event(_blocked())
-        assert f"{CONTAINER}:1" in sub._pending
-        mock_notifier.notify.reset_mock()
-        await sub._on_event(
-            ClearanceEvent(type="container_exited", container=CONTAINER, reason="poststop")
-        )
-        for _ in range(3):
-            await asyncio.sleep(0)
-        # No "Container stopped: …" popup rendered.
-        assert not any(
-            c.args[0].startswith("Container stopped:") for c in mock_notifier.notify.await_args_list
-        )
-        assert f"{CONTAINER}:1" not in sub._pending

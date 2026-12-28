@@ -8,10 +8,10 @@ One method — ``Apply(container, dest, action)`` returning
 verdict helper that actually execs ``terok-shield allow|deny``.
 
 The interface is dumb on purpose: the hub already did the authz
-check (request_id matches the emitted ``connection_blocked``
-triple); the helper just forwards to shield and passes the outcome
-back.  Security-critical invariants stay on the hub side where
-their caller-trust story is easiest to audit.
+check (the verdict answers an approval of its own); the helper just
+forwards to shield and passes the outcome back.  Security-critical
+invariants stay on the hub side where their caller-trust story is
+easiest to audit.
 """
 
 import asyncio
@@ -19,7 +19,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TypedDict
 
-from asyncvarlink import VarlinkInterface, varlinkmethod
+from asyncvarlink import TypedVarlinkErrorReply, VarlinkInterface, varlinkmethod
 
 _log = logging.getLogger(__name__)
 
@@ -34,6 +34,19 @@ class VerdictReply(TypedDict):
     stderr: str
 
 
+class VerdictRefused(TypedVarlinkErrorReply, interface=VERDICT_INTERFACE_NAME, paramprefix=""):
+    """Shield did not run, or refused the verdict: nothing changed, and ``reason`` says why."""
+
+    class Parameters:
+        """Typed payload for the varlink error reply."""
+
+        reason: str
+
+    def __str__(self) -> str:
+        """Return the reason, ready for the operator."""
+        return str(self.parameters["reason"])
+
+
 class Verdict1Interface(VarlinkInterface, name=VERDICT_INTERFACE_NAME):
     """Minimal varlink interface served by the verdict helper.
 
@@ -41,6 +54,8 @@ class Verdict1Interface(VarlinkInterface, name=VERDICT_INTERFACE_NAME):
     without a live shield subprocess.  Async because the hub client
     awaits on it; the helper's implementation is async anyway.
     """
+
+    errors = (VerdictRefused,)
 
     def __init__(
         self, apply_verdict: Callable[[str, str, str], Awaitable[tuple[bool, str]]]
@@ -54,18 +69,19 @@ class Verdict1Interface(VarlinkInterface, name=VERDICT_INTERFACE_NAME):
     ) -> VerdictReply:
         """Run ``terok-shield <action> <container> <dest>`` and report the outcome.
 
-        The helper never raises — spawn failure, non-zero exit, and
-        timeout all fold into ``ok=False`` with a reason string the
-        hub re-raises to its own client as
-        [`ShieldCliFailed`][terok_clearance.wire.errors.ShieldCliFailed].  Any
-        unexpected exception from the injected helper is caught here
-        too so it surfaces as a structured reply instead of a varlink
+        ``ok=False`` says that nobody knows whether the verdict holds: shield
+        failed on the way, or did not end in time.  ``stderr`` has its words.
+        Any unexpected exception from the injected helper is folded into the
+        same reply, so it surfaces with its text instead of as a varlink
         transport error on the hub side; ``CancelledError`` is always
         re-raised so shutdown propagates cleanly.
+
+        Raises [`VerdictRefused`][terok_clearance.verdict.interface.VerdictRefused]
+        when shield changed nothing.
         """
         try:
             ok, stderr = await self._apply_verdict(container, dest, action)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, VerdictRefused):
             raise
         except Exception as exc:  # noqa: BLE001 - contract: never leaks
             _log.exception("unexpected verdict helper failure")

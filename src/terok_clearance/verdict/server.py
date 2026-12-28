@@ -9,8 +9,8 @@ per-container-supervisor model the helper runs inside the
 per-container socket; the standalone ``terok-clearance-hub serve-verdict``
 entry point is kept for integration testing.
 
-Stateless: no authz decisions, no request-id binding, no fan-out.
-The hub already validated the verdict triple before forwarding; the
+Stateless: no authz decisions, no approvals, no fan-out.
+The hub forwards only what one of its own approvals names; the
 helper exists solely to isolate the hostile exec path from the
 hardened receive path.
 """
@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import signal
 import sys
 from collections.abc import Callable
 from contextlib import AbstractContextManager
@@ -30,7 +31,7 @@ from asyncvarlink import VarlinkInterfaceRegistry, VarlinkUnixServer, create_uni
 from asyncvarlink.serviceinterface import VarlinkServiceInterface
 from terok_util import find_host_tool
 
-from terok_clearance.verdict.interface import Verdict1Interface
+from terok_clearance.verdict.interface import Verdict1Interface, VerdictRefused
 from terok_clearance.verdict.socket import default_verdict_socket_path
 from terok_clearance.wire.socket import bind_hardened
 
@@ -60,43 +61,57 @@ _SHIELD_CLI_TIMEOUT_S = 10.0
 #: parameter.
 _STDERR_CAP_BYTES = 512
 
+#: The exit status of a ``terok-shield`` that refused a verdict and changed
+#: nothing.  After any other failure the ruleset may have changed.
+_SHIELD_REFUSED = 3
+
 
 async def run_shield(
     shield_binary: str | None, container: str, dest: str, action: str
 ) -> tuple[bool, str]:
     """Invoke ``terok-shield <action> <container> <dest>``; return ``(ok, snippet)``.
 
-    Bounded by `_SHIELD_CLI_TIMEOUT_S`.  Spawn errors, non-zero
-    exit, and timeouts all fold into ``(False, reason)`` so callers
-    see one shape regardless of how shield misbehaved.  ``snippet``
-    is capped at `_STDERR_CAP_BYTES`.
+    Shield gets `_SHIELD_CLI_TIMEOUT_S`, and then ends with all it has started.
+    A failure or a timeout folds into ``(False, reason)``: nobody knows what
+    shield did until then.  ``snippet`` is capped at `_STDERR_CAP_BYTES`.
+
+    Raises [`VerdictRefused`][terok_clearance.verdict.interface.VerdictRefused]
+    when shield refused the verdict, or could not be started at all.
     """
     if not shield_binary:
-        return False, "terok-shield not found on PATH"
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            shield_binary,
-            action,
-            container,
-            dest,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except OSError as exc:
-        _log.exception("failed to spawn terok-shield")
-        return False, f"spawn failed: {exc}"
-    try:
-        _, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=_SHIELD_CLI_TIMEOUT_S)
-    except TimeoutError:
-        proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.communicate()
-        _log.warning("shield %s timed out after %gs", action, _SHIELD_CLI_TIMEOUT_S)
-        return False, f"timed out after {_SHIELD_CLI_TIMEOUT_S}s"
-    snippet = (stderr_bytes[:_STDERR_CAP_BYTES] or b"").decode(errors="replace").strip()
+        raise VerdictRefused(reason="terok-shield not found on PATH")
+    # A pipe would stay open as long as any child of shield does.  With a file,
+    # the end of shield itself decides; in memory, a full disk cannot spoil it.
+    with open(os.memfd_create("terok-shield-stderr"), "r+b") as stderr:
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                shield_binary,
+                action,
+                container,
+                dest,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=stderr,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            _log.exception("failed to spawn terok-shield")
+            raise VerdictRefused(reason=f"spawn failed: {exc}") from exc
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=_SHIELD_CLI_TIMEOUT_S)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            await proc.wait()
+            _log.warning("shield %s timed out after %gs", action, _SHIELD_CLI_TIMEOUT_S)
+            return False, f"timed out after {_SHIELD_CLI_TIMEOUT_S}s"
+        stderr.seek(0)
+        snippet = stderr.read(_STDERR_CAP_BYTES).decode(errors="replace").strip()
     ok = proc.returncode == 0
     if not ok:
+        snippet = snippet or f"terok-shield ended with status {proc.returncode}"
         _log.warning("shield %s failed: %s", action, snippet)
+    if proc.returncode == _SHIELD_REFUSED:
+        raise VerdictRefused(reason=snippet)
     return ok, snippet
 
 

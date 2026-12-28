@@ -3,8 +3,8 @@
 
 """The [`ClearanceEvent`][terok_clearance.domain.events.ClearanceEvent] value type.
 
-One flat dataclass carries every event kind the hub fans out to
-subscribers.  Varlink IDL can't model sum types directly, so the
+One flat dataclass carries every event kind the hub hands to its
+clients.  Varlink IDL can't model sum types directly, so the
 ``type`` field discriminates and the remaining fields are populated
 per-kind — the same pattern ``io.systemd.Resolve.Monitor`` uses.
 
@@ -72,13 +72,13 @@ DOSSIER_CONTAINER_NAME = "container_name"
 
 @dataclass
 class ClearanceEvent:
-    """One event fanned out to every ``Subscribe()`` caller.
+    """A blocked connection, or something that happened to a container or its shield.
 
     ``type`` + ``container`` are always populated; the remaining fields
     are filled in per-kind and default to zero-values otherwise.
 
     ``container`` is the hub's key for the container — what ``SetMute``
-    and ``Verdict`` take and ``Mutes()`` returns: under the terok
+    takes and ``Mutes()`` returns: under the terok
     supervisor, the 12-char short container id the shield reader stamps
     on everything it emits.  It is never the podman name and never a task
     name — those live in ``dossier`` for display, and addressing a mute by
@@ -87,11 +87,13 @@ class ClearanceEvent:
     Known values of ``type`` (additional fields beyond ``container``):
 
     * ``connection_blocked`` — ``request_id``, ``dest``, ``port``,
-      ``proto``, ``domain``, ``dossier``.  Requires an operator verdict.
-    * ``verdict_applied`` — ``request_id``, ``action``, ``ok``; when ``ok``
-      is false, ``reason`` carries what ``terok-shield`` said (sanitised),
-      such as the security tier's "break-glass only" line naming the
-      override.
+      ``proto``, ``domain``, ``dossier``.  Requires an operator verdict,
+      so it comes inside a
+      [`ShieldApproval`][terok_clearance.wire.interface.ShieldApproval]
+      and not on ``Subscribe()``.
+    * ``verdict_applied`` — ``request_id``, ``action``, ``ok``, and in
+      ``reason`` what ``terok-shield`` said.  Only hubs of release 0.8.4
+      and before send it.
     * ``container_started`` — ``dossier``.
     * ``container_exited`` — ``reason``, ``dossier``.
     * ``shield_up`` / ``shield_down`` / ``shield_disengaged`` — ``dossier``.
@@ -111,3 +113,8 @@ class ClearanceEvent:
     ok: bool = False
     reason: str = ""
     dossier: Dossier = field(default_factory=dict)
+
+    @property
+    def target(self) -> str:
+        """What a verdict on a blocked connection covers: its domain, or the address without one."""
+        return self.domain or self.dest
