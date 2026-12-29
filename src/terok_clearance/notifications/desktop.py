@@ -204,6 +204,8 @@ class DbusNotifier:
 
     Args:
         app_name: Application name sent with every notification.
+        app_icon: Icon name or ``file:///`` URI for the notifications that name
+            no icon of their own.  Empty means the terok logo.
     """
 
     #: Sender-agnostic match rule for the two notification signals we
@@ -220,9 +222,10 @@ class DbusNotifier:
     #: the spec.
     _SIGNAL_MATCH_RULE = f"type='signal',interface='{INTERFACE_NAME}',path='{OBJECT_PATH}'"
 
-    def __init__(self, app_name: str = "terok") -> None:
-        """Initialise with the given application name."""
+    def __init__(self, app_name: str = "terok", app_icon: str = "") -> None:
+        """Initialise with the given application name and icon."""
         self._app_name = app_name
+        self._app_icon = app_icon
         self._conn: _Connection | None = None
         self._callbacks: dict[int, Callable[[str], None]] = {}
         self._connect_lock = asyncio.Lock()
@@ -501,7 +504,7 @@ class DbusNotifier:
         notification_id = await conn.interface.call_notify(
             self._app_name,
             replaces_id,
-            app_icon or _default_app_icon(),
+            app_icon or self._app_icon or _default_app_icon(),
             _pango_escape(summary),
             _pango_escape(body),
             actions_flat,

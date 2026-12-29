@@ -52,16 +52,18 @@ class NullNotifier:
         """Accept and discard a teardown request."""
 
 
-async def create_notifier(app_name: str = "terok") -> Notifier:
+async def create_notifier(app_name: str = "terok", app_icon: str = "") -> Notifier:
     """Return a connected ``DbusNotifier``, or a ``NullNotifier`` on failure.
 
     Args:
         app_name: Application name sent with every notification.
+        app_icon: Icon name or ``file:///`` URI for the notifications that name
+            no icon of their own.  Empty means the terok logo.
 
     Returns:
         A ``Notifier``-compatible instance.
     """
-    notifier = DbusNotifier(app_name)
+    notifier = DbusNotifier(app_name, app_icon)
     try:
         await notifier.connect()
     except (OSError, DBusFastError, ValueError) as exc:
