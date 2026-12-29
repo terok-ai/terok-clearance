@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from terok_clearance.notifications.desktop import DbusNotifier
+from terok_clearance.notifications.factory import create_notifier
 
 
 @pytest.fixture(autouse=True)
@@ -215,6 +216,18 @@ class TestDbusNotifierNotify:
             await notifier.notify("Title", app_icon="dialog-warning")
             iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
             assert iface.call_notify.call_args[0][2] == "dialog-warning"
+
+    async def test_an_application_brings_its_own_icon(self, mock_bus: MagicMock):
+        """The icon of the application replaces the logo, and one call can replace both."""
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = await create_notifier("my-app", app_icon="my-app")
+            await notifier.notify("Title")
+            await notifier.notify("Title", app_icon="dialog-warning")
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        assert [call.args[2] for call in iface.call_notify.call_args_list] == [
+            "my-app",
+            "dialog-warning",
+        ]
 
     async def test_pango_markup_escaped_in_summary_and_body(self, mock_bus: MagicMock):
         """``& < >`` in caller-supplied strings are escaped just before D-Bus.

@@ -94,7 +94,7 @@ async def apply(subject, action) -> DecisionOutcome: ...  # the effect of "allow
 
 inbox = ApprovalInbox(apply)
 presenter = ApprovalPresenter(
-    await create_notifier("my-app"),
+    await create_notifier("my-app", app_icon="my-app"),  # an icon name or a file:// URI
     describe=lambda subject: ApprovalPrompt(title=subject.name),
     decide=lambda request, action: inbox.decide(request.revision, action),
 )
