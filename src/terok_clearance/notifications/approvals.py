@@ -77,7 +77,8 @@ class _Row[T]:
     ``source`` is ``None`` once the source no longer lists the approval.
     ``own`` is a decision made here, for as long as the source has no later
     word on it.  ``shown`` is the revision on the screen with the arguments of
-    its ``notify``; they are empty until that has succeeded.
+    its ``notify``; they are empty until that has succeeded.  It is ``None``
+    while the approval has never been on the screen.
     """
 
     source: ApprovalRequest[T] | None
@@ -200,16 +201,16 @@ class ApprovalPresenter[T]:
 
         With *leave_unknown*, a decision without a confirmation stays on the
         screen until the user closes it.  It has no buttons, so it needs no
-        process behind it.  A decision that is dropped after it was sent is
-        one of these.
+        process behind it.  A dropped decision is one of these.
         """
         self._closed, self._leave_unknown = True, leave_unknown
+        for row in self._rows.values():
+            if row.own and row.own.state is ApprovalState.APPLYING:
+                row.conclude(row.own, ApprovalState.UNKNOWN, "Interrupted before the answer came.")
         for decision in self._decisions:
             decision.cancel()
-        if self._decisions:
-            await asyncio.wait(self._decisions, timeout=_CLOSE_TIMEOUT_S)
         rendering = self._render_soon()
-        await asyncio.wait([rendering], timeout=_CLOSE_TIMEOUT_S)
+        await asyncio.wait([rendering, *self._decisions], timeout=_CLOSE_TIMEOUT_S)
         rendering.cancel()
 
     # ── notifications ──────────────────────────────────────────────────
@@ -227,8 +228,6 @@ class ApprovalPresenter[T]:
             self._changed = False
             waiting = False
             for request_id, row in tuple(self._rows.items()):
-                if self._rows.get(request_id) is not row:
-                    continue  # it was over before it could be shown
                 if self._has_to_wait(row):
                     waiting = True
                     continue
@@ -243,10 +242,9 @@ class ApprovalPresenter[T]:
 
     def _has_to_wait(self, row: _Row[T]) -> bool:
         """Whether the question of *row* is new, and there are enough on the screen."""
-        if self._max_questions is None or self._closed or row.notification_id or not row.asks:
+        if self._max_questions is None or self._closed or row.shown or not row.asks:
             return False
-        asked = sum(bool(r.notification_id) and r.asks for r in self._rows.values())
-        return asked >= self._max_questions
+        return sum(bool(r.shown) and r.asks for r in self._rows.values()) >= self._max_questions
 
     async def _show_more(self, waiting: bool) -> None:
         """Say once that approvals are *waiting*, for as long as they do."""
@@ -262,14 +260,18 @@ class ApprovalPresenter[T]:
         """Send, replace or close the notification of one row.
 
         A new revision is sent even when it reads the same, because a button
-        decides only the revision it was shown for.
+        decides only the revision it was shown for.  A confirmation only takes
+        the place of a question.
         """
         request = row.request
         if self._closed and not (
             self._leave_unknown and request and request.state is ApprovalState.UNKNOWN
         ):
             request = None
-        if request is None or (request.state is ApprovalState.APPLIED and not self._notify_applied):
+        if request is None or (
+            request.state is ApprovalState.APPLIED
+            and not (self._notify_applied and row.shown is not None)
+        ):
             if row.shown is not None and row.notification_id:
                 await self._notifier.close(row.notification_id)
             row.shown, row.notification_id = None, 0
@@ -278,7 +280,14 @@ class ApprovalPresenter[T]:
         if row.shown == (revision, wanted):
             return
         row.shown = (revision, {})
-        row.notification_id = await self._notifier.notify(**wanted, replaces_id=row.notification_id)
+        try:
+            row.notification_id = await self._notifier.notify(
+                **wanted, replaces_id=row.notification_id
+            )
+        except Exception:
+            if not row.notification_id:
+                row.shown = None
+            raise
         row.shown = (revision, wanted)
         if wanted["actions"]:
             await self._notifier.on_action(
@@ -345,9 +354,6 @@ class ApprovalPresenter[T]:
                 row.own = None
                 if row.source and row.source.state is ApprovalState.PENDING:
                     row.source = replace(row.source, detail=str(exc))
-        except asyncio.CancelledError:
-            row.conclude(claim, ApprovalState.UNKNOWN, "Interrupted before the answer came.")
-            raise
         except Exception as exc:
             _log.exception("decision for request %s failed", request.request_id)
             row.conclude(claim, ApprovalState.UNKNOWN, str(exc) or type(exc).__name__)

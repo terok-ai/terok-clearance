@@ -524,12 +524,10 @@ class TestRequiredDesktop:
         monkeypatch.setattr("terok_clearance.notifications.desktop._SERVICE_TIMEOUT_S", 0.01)
         iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
         iface.call_get_server_information = AsyncMock(side_effect=asyncio.Event().wait)
-        with (
-            patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus),
-            pytest.raises(DesktopUnavailable, match="no answer"),
-        ):
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             async with asyncio.timeout(2):
-                await create_notifier(required=True)
+                with pytest.raises(DesktopUnavailable, match="no answer"):
+                    await create_notifier(required=True)
         mock_bus.disconnect.assert_called_once_with()
 
     async def test_a_cancelled_check_closes_the_connection(self, mock_bus: MagicMock) -> None:

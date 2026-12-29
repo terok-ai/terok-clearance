@@ -573,16 +573,37 @@ async def test_an_unconfirmed_decision_can_outlive_the_presenter(bench: Bench) -
     assert not bench.screen.only["actions"]
 
 
-async def test_a_decision_that_close_interrupts_is_not_confirmed(bench: Bench) -> None:
-    """It has been sent, so nobody knows what it did.  One that was not sent yet just goes."""
+async def test_a_decision_that_close_interrupts_is_not_confirmed(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notification that just goes after a click would look like success.
+
+    It makes no difference how long the decision takes to stop.
+    """
+    monkeypatch.setattr("terok_clearance.notifications.approvals._CLOSE_TIMEOUT_S", 0.005)
     bench.decisions.answers.clear()
     await bench.show(PENDING, OTHER)
     bench.screen.clicks[1]("allow")
     await eventually(lambda: bench.decisions.received)
-    bench.screen.clicks[2]("allow")
+    bench.screen.clicks[2]("deny")
     await bench.presenter.close(leave_unknown=True)
-    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+    assert _summaries(bench) == ["Allow not confirmed: First", "Deny not confirmed: Second"]
     assert len(bench.decisions.received) == 1
+
+
+async def test_a_cancelled_close_still_says_what_is_not_confirmed(bench: Bench) -> None:
+    """The application may be in more of a hurry than the desktop."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.screen.responds.clear()
+    closing = asyncio.create_task(bench.presenter.close(leave_unknown=True))
+    await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.wait([closing])
+    bench.screen.responds.set()
+    await eventually(lambda: bench.screen.only["summary"] == "Allow not confirmed: First")
 
 
 async def test_close_takes_an_unconfirmed_decision_away_by_default(bench: Bench) -> None:
@@ -678,6 +699,34 @@ async def test_a_question_that_cannot_be_shown_takes_no_place(crowd: Bench) -> N
     assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3", HINT]
     await crowd.show(MANY[0], MANY[2])
     assert _summaries(crowd) == ["Pending: No. 3", "Pending: No. 1"]
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+async def test_a_question_that_was_never_shown_brings_no_confirmation(
+    crowd: Bench, in_time: bool
+) -> None:
+    """The decision was made elsewhere, before or after the desktop refused the question."""
+    crowd.screen.fails_for = "Pending"
+    crowd.screen.responds.clear()
+    crowd.offer(MANY[0])
+    await asyncio.sleep(0.01)
+    if not in_time:
+        crowd.screen.responds.set()
+        await settled()
+    crowd.offer(replace(MANY[0], state=ApprovalState.APPLIED, action="allow"))
+    crowd.screen.responds.set()
+    await settled()
+    assert not crowd.screen.shown
+
+
+async def test_a_question_whose_update_was_refused_still_goes(bench: Bench) -> None:
+    """The old text is still on the screen, so the end of the approval must reach it."""
+    await bench.show(PENDING)
+    bench.screen.fails_for = "Pending"
+    await bench.show(PENDING_AGAIN)
+    assert bench.screen.only["summary"] == "Pending: First"
+    await bench.show(replace(PENDING_AGAIN, state=ApprovalState.APPLIED, action="deny"))
+    assert bench.screen.only["summary"] == "Denied: First"
 
 
 async def test_a_hint_that_did_not_go_is_closed_again(crowd: Bench) -> None:
