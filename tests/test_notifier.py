@@ -517,6 +517,39 @@ class TestRequiredDesktop:
                 await create_notifier(required=True)
         mock_bus.disconnect.assert_called_once_with()
 
+    async def test_a_service_that_never_answers(
+        self, mock_bus: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The application does not wait for it for ever."""
+        monkeypatch.setattr("terok_clearance.notifications.desktop._SERVICE_TIMEOUT_S", 0.01)
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(side_effect=asyncio.Event().wait)
+        with (
+            patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus),
+            pytest.raises(DesktopUnavailable, match="no answer"),
+        ):
+            async with asyncio.timeout(2):
+                await create_notifier(required=True)
+        mock_bus.disconnect.assert_called_once_with()
+
+    async def test_a_cancelled_check_closes_the_connection(self, mock_bus: MagicMock) -> None:
+        """The caller never got the notifier, so it could not do so."""
+        asked = asyncio.Event()
+
+        async def never() -> None:
+            asked.set()
+            await asyncio.Event().wait()
+
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = never
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            creating = asyncio.create_task(create_notifier(required=True))
+            await asked.wait()
+            creating.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await creating
+        mock_bus.disconnect.assert_called_once_with()
+
     async def test_a_desktop(self, mock_bus: MagicMock) -> None:
         """A service that answers is all it takes."""
         iface = mock_bus.get_proxy_object.return_value.get_interface.return_value

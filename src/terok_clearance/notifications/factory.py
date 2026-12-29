@@ -86,4 +86,8 @@ async def create_notifier(
             raise DesktopUnavailable(f"no desktop notification service: {exc}") from exc
         _log.debug("D-Bus session bus unavailable, falling back to NullNotifier: %s", exc)
         return NullNotifier()
+    except BaseException:
+        # Nobody else can close the connection of a cancelled call.
+        await notifier.disconnect()
+        raise
     return notifier

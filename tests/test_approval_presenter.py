@@ -101,6 +101,7 @@ class Decisions:
             await self.answers.wait()
         except asyncio.CancelledError:
             self.cancelled = True
+            await asyncio.sleep(0.01)  # like a client that closes its connection first
             raise
         if isinstance(self.outcome, Exception):
             raise self.outcome
@@ -572,6 +573,18 @@ async def test_an_unconfirmed_decision_can_outlive_the_presenter(bench: Bench) -
     assert not bench.screen.only["actions"]
 
 
+async def test_a_decision_that_close_interrupts_is_not_confirmed(bench: Bench) -> None:
+    """It has been sent, so nobody knows what it did.  One that was not sent yet just goes."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING, OTHER)
+    bench.screen.clicks[1]("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.screen.clicks[2]("allow")
+    await bench.presenter.close(leave_unknown=True)
+    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+    assert len(bench.decisions.received) == 1
+
+
 async def test_close_takes_an_unconfirmed_decision_away_by_default(bench: Bench) -> None:
     """A presenter whose source has ended leaves nothing behind."""
     await bench.show(_decided(ApprovalState.UNKNOWN))
@@ -639,6 +652,43 @@ async def test_a_question_that_was_never_asked_ends_silently(crowd: Bench) -> No
     decided = [replace(r, state=ApprovalState.APPLIED, action="deny") for r in MANY[2:]]
     await crowd.show(*MANY[:2], *decided)
     assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+
+
+async def test_a_question_that_ends_during_a_slow_update_is_not_shown(crowd: Bench) -> None:
+    """The desktop may still be busy with an older question when a waiting one is decided."""
+    await crowd.show(*MANY[:3])
+    crowd.screen.responds.clear()
+    asked_again = replace(MANY[0], revision="revision-9")
+    crowd.offer(asked_again, *MANY[1:3])
+    await asyncio.sleep(0.01)
+    decided = replace(MANY[2], state=ApprovalState.APPLIED, action="deny")
+    crowd.offer(asked_again, MANY[1], decided)
+    crowd.screen.responds.set()
+    await settled()
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+
+
+async def test_a_question_that_cannot_be_shown_takes_no_place(crowd: Bench) -> None:
+    """The others are asked instead, and it follows when there is a place again."""
+    crowd.screen.fails_for = "No. 1"
+    await crowd.show(*MANY[:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3"]
+    crowd.screen.fails_for = ""
+    await crowd.show(*MANY[:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3", HINT]
+    await crowd.show(MANY[0], MANY[2])
+    assert _summaries(crowd) == ["Pending: No. 3", "Pending: No. 1"]
+
+
+async def test_a_hint_that_did_not_go_is_closed_again(crowd: Bench) -> None:
+    """One failure of the desktop does not leave it on the screen for good."""
+    await crowd.show(*MANY[:3])
+    crowd.screen.fails_for = HINT
+    await crowd.show(*MANY[:2])
+    assert HINT in _summaries(crowd)
+    crowd.screen.fails_for = ""
+    await crowd.show(MANY[0])
+    assert _summaries(crowd) == ["Pending: No. 1"]
 
 
 async def test_close_takes_the_hint_away(crowd: Bench) -> None:

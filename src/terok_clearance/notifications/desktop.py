@@ -52,6 +52,9 @@ BUS_NAME = "org.freedesktop.Notifications"
 OBJECT_PATH = "/org/freedesktop/Notifications"
 INTERFACE_NAME = "org.freedesktop.Notifications"
 
+#: How long a notification service may take to answer, or to start.
+_SERVICE_TIMEOUT_S = 10.0
+
 #: Hand-rolled introspection XML for the freedesktop Notifications
 #: interface — the only methods + signals our notifier touches.  Used
 #: instead of a runtime ``bus.introspect()`` because the spec is fixed
@@ -330,7 +333,11 @@ class DbusNotifier:
     async def check_service(self) -> None:
         """Raise unless a notification service answers.  The bus starts it if it can."""
         await self.connect()
-        await cast(_Connection, self._conn).interface.call_get_server_information()
+        try:
+            async with asyncio.timeout(_SERVICE_TIMEOUT_S):
+                await cast(_Connection, self._conn).interface.call_get_server_information()
+        except TimeoutError as exc:
+            raise TimeoutError(f"no answer after {_SERVICE_TIMEOUT_S:g} s") from exc
 
     async def _add_signal_match(self, bus: MessageBus) -> None:
         """Register our signal match rule with the bus daemon.
