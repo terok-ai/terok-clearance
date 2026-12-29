@@ -69,6 +69,7 @@ _LAZY = {
     "ApprovalSnapshot": "terok_clearance.domain.approvals",
     "ApprovalState": "terok_clearance.domain.approvals",
     "DecisionOutcome": "terok_clearance.domain.approvals",
+    "DesktopUnavailable": "terok_clearance.notifications.factory",
     "InboxFull": "terok_clearance.domain.approvals",
     "ALL_NOTIFY_CATEGORIES": "terok_clearance.client.subscriber",
     "NOTIFY_BLOCKED": "terok_clearance.client.subscriber",
@@ -85,6 +86,7 @@ _LAZY = {
     "VerdictServer": "terok_clearance.verdict.server",
     "CallbackNotifier": "terok_clearance.notifications.callback",
     "Notification": "terok_clearance.notifications.callback",
+    "Notifier": "terok_clearance.notifications.protocol",
     "create_notifier": "terok_clearance.notifications.factory",
     "default_clearance_socket_path": "terok_clearance.wire.socket",
     "COMMANDS": "terok_clearance.commands",
@@ -110,12 +112,14 @@ __all__ = [
     "ClearanceEvent",
     "ClearanceHub",
     "DecisionOutcome",
+    "DesktopUnavailable",
     "EventSubscriber",
     "InboxFull",
     "MultiSocketSubscriber",
     "NOTIFY_BLOCKED",
     "NOTIFY_VERDICT",
     "Notification",
+    "Notifier",
     "RawClearanceSection",
     "ShieldApproval",
     "VerdictClient",
@@ -174,7 +178,8 @@ if TYPE_CHECKING:  # keep IDEs and mypy seeing the full public surface
     from terok_clearance.hub.server import ClearanceHub
     from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
     from terok_clearance.notifications.callback import CallbackNotifier, Notification
-    from terok_clearance.notifications.factory import create_notifier
+    from terok_clearance.notifications.factory import DesktopUnavailable, create_notifier
+    from terok_clearance.notifications.protocol import Notifier
     from terok_clearance.verdict.client import VerdictClient
     from terok_clearance.verdict.server import VerdictServer
     from terok_clearance.wire.interface import ShieldApproval

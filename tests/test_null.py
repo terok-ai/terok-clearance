@@ -41,6 +41,7 @@ class TestNullNotifier:
 
     async def test_on_action_is_noop(self, null: NullNotifier):
         await null.on_action(1, lambda _: None)  # should not raise
+        await null.on_dismiss(1, lambda: None)
 
     async def test_close_is_noop(self, null: NullNotifier):
         await null.close(42)  # should not raise

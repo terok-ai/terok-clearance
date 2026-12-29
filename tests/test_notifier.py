@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from dbus_fast.errors import DBusError
 
-from terok_clearance.notifications.desktop import DbusNotifier
-from terok_clearance.notifications.factory import create_notifier
+from terok_clearance.notifications.desktop import CloseReason, DbusNotifier
+from terok_clearance.notifications.factory import DesktopUnavailable, create_notifier
 
 
 @pytest.fixture(autouse=True)
@@ -359,6 +360,44 @@ class TestDbusNotifierActions:
             notifier = DbusNotifier()
             notifier._handle_action(999, "allow")  # should not raise
 
+    @pytest.mark.parametrize("reason", CloseReason)
+    async def test_only_a_dismissal_is_passed_on(self, mock_bus: MagicMock, reason: CloseReason):
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            await notifier.connect()
+            dismissed = MagicMock()
+            await notifier.on_dismiss(7, dismissed)
+            notifier._handle_closed(7, reason)
+            notifier._handle_closed(7, reason)
+            assert dismissed.call_count == (reason is CloseReason.DISMISSED)
+
+    @pytest.mark.parametrize("reason", CloseReason)
+    async def test_what_is_gone_is_not_closed(self, mock_bus: MagicMock, reason: CloseReason):
+        """A desktop may answer with an error then."""
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            nid = await notifier.notify("hello")
+            notifier._handle_closed(nid, reason)
+            await notifier.close(nid)
+            iface.call_close_notification.assert_not_called()
+
+    async def test_a_close_that_failed_can_be_repeated(self, mock_bus: MagicMock):
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_close_notification = AsyncMock(side_effect=[DBusError("a.b.Busy", "busy"), None])
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            nid = await notifier.notify("hello")
+            dismissed = MagicMock()
+            await notifier.on_dismiss(nid, dismissed)
+            with pytest.raises(DBusError, match="busy"):
+                await notifier.close(nid)
+            for _ in range(2):
+                await notifier.close(nid)
+            assert iface.call_close_notification.await_count == 2
+            notifier._handle_closed(nid, CloseReason.DISMISSED)
+            dismissed.assert_not_called()
+
     async def test_handle_closed_removes_callback(self, mock_bus: MagicMock):
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()
@@ -369,12 +408,12 @@ class TestDbusNotifierActions:
     async def test_close_removes_callback_and_calls_dbus(self, mock_bus: MagicMock):
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()
-            await notifier.connect()
-            await notifier.on_action(7, MagicMock())
-            await notifier.close(7)
-            assert 7 not in notifier._callbacks
+            nid = await notifier.notify("hello")
+            await notifier.on_action(nid, MagicMock())
+            await notifier.close(nid)
+            assert nid not in notifier._callbacks
             iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
-            iface.call_close_notification.assert_awaited_once_with(7)
+            iface.call_close_notification.assert_awaited_once_with(nid)
 
 
 def _signal_msg(member: str, body: list, *, sender: str = ":1.30") -> MagicMock:
@@ -490,3 +529,66 @@ class TestDispatchSignal:
             await notifier.on_action(21, cb)
             notifier._dispatch_signal(_signal_msg("ActionInvoked", [21, "allow"]))
             cb.assert_not_called()
+
+
+class TestRequiredDesktop:
+    """An application that is of no use without a desktop hears that there is none."""
+
+    async def test_no_session_bus(self, mock_bus: MagicMock) -> None:
+        """The silent fallback is not for everybody."""
+        mock_bus.connect.side_effect = OSError("no such socket")
+        with (
+            patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus),
+            pytest.raises(DesktopUnavailable, match="no such socket"),
+        ):
+            await create_notifier(required=True)
+
+    async def test_a_bus_without_a_notification_service(self, mock_bus: MagicMock) -> None:
+        """The connection does not stay open, and the default does not ask."""
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(
+            side_effect=DBusError("org.freedesktop.DBus.Error.ServiceUnknown", "not provided")
+        )
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            assert isinstance(await create_notifier(), DbusNotifier)
+            with pytest.raises(DesktopUnavailable, match="not provided"):
+                await create_notifier(required=True)
+        mock_bus.disconnect.assert_called_once_with()
+
+    async def test_a_service_that_never_answers(
+        self, mock_bus: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The application does not wait for it for ever."""
+        monkeypatch.setattr("terok_clearance.notifications.desktop._SERVICE_TIMEOUT_S", 0.01)
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(side_effect=asyncio.Event().wait)
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            async with asyncio.timeout(2):
+                with pytest.raises(DesktopUnavailable, match="no answer"):
+                    await create_notifier(required=True)
+        mock_bus.disconnect.assert_called_once_with()
+
+    async def test_a_cancelled_check_closes_the_connection(self, mock_bus: MagicMock) -> None:
+        """The caller never got the notifier, so it could not do so."""
+        asked = asyncio.Event()
+
+        async def never() -> None:
+            asked.set()
+            await asyncio.Event().wait()
+
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = never
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            creating = asyncio.create_task(create_notifier(required=True))
+            await asked.wait()
+            creating.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await creating
+        mock_bus.disconnect.assert_called_once_with()
+
+    async def test_a_desktop(self, mock_bus: MagicMock) -> None:
+        """A service that answers is all it takes."""
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(return_value=["shell", "", "", "1.2"])
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            assert isinstance(await create_notifier(required=True), DbusNotifier)

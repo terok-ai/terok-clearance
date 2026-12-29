@@ -44,9 +44,11 @@ class Screen:
     def __init__(self) -> None:
         self.shown: dict[int, dict[str, Any]] = {}
         self.clicks: dict[int, Callable[[str], None]] = {}
+        self.dismissals: dict[int, Callable[[], None]] = {}
         self.responds = asyncio.Event()
         self.responds.set()
         self.fails_for = ""
+        self.delay = 0.0
         self._ids = itertools.count(1)
 
     async def notify(
@@ -60,6 +62,15 @@ class Screen:
     async def on_action(self, notification_id: int, callback: Callable[[str], None]) -> None:
         self.clicks[notification_id] = callback
 
+    async def on_dismiss(self, notification_id: int, callback: Callable[[], None]) -> None:
+        self.dismissals[notification_id] = callback
+
+    def dismiss(self, summary: str) -> None:
+        """Have the user close the notification with this *summary*."""
+        (nid,) = (nid for nid, shown in self.shown.items() if shown["summary"] == summary)
+        del self.shown[nid]
+        self.dismissals.pop(nid)()
+
     async def close(self, notification_id: int) -> None:
         await self._answer(self.shown[notification_id]["summary"])
         del self.shown[notification_id]
@@ -69,6 +80,8 @@ class Screen:
 
     async def _answer(self, summary: str) -> None:
         await self.responds.wait()
+        if self.delay:
+            await asyncio.sleep(self.delay)
         if self.fails_for and self.fails_for in summary:
             raise RuntimeError("the desktop refuses")
 
@@ -91,6 +104,7 @@ class Decisions:
     received: list[tuple[ApprovalRequest[str], str]] = field(default_factory=list)
     answers: asyncio.Event = field(default_factory=asyncio.Event)
     cancelled: bool = False
+    finishes: bool = False
 
     def __post_init__(self) -> None:
         self.answers.set()
@@ -101,7 +115,9 @@ class Decisions:
             await self.answers.wait()
         except asyncio.CancelledError:
             self.cancelled = True
-            raise
+            await asyncio.sleep(0.01)  # like a client that closes its connection first
+            if not self.finishes:
+                raise
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return self.outcome
@@ -559,3 +575,254 @@ async def test_close_does_not_wait_for_a_desktop_that_hangs(bench: Bench) -> Non
     async with asyncio.timeout(1.5):
         await bench.presenter.close()
     await settled()
+
+
+async def test_an_unconfirmed_decision_can_outlive_the_presenter(bench: Bench) -> None:
+    """Only what the operator still has to know is left, and it has no buttons."""
+    bench.decisions.outcome = DecisionOutcome(False, "no answer")
+    await bench.show(PENDING, OTHER)
+    bench.screen.clicks[1]("allow")
+    await settled()
+    await bench.presenter.close(leave_unknown=True)
+    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+    assert not bench.screen.only["actions"]
+
+
+async def test_a_decision_that_close_interrupts_is_not_confirmed(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notification that just goes after a click would look like success.
+
+    It makes no difference how long the decision takes to stop.
+    """
+    monkeypatch.setattr("terok_clearance.notifications.approvals._CLOSE_TIMEOUT_S", 0.005)
+    bench.decisions.answers.clear()
+    await bench.show(PENDING, OTHER)
+    bench.screen.clicks[1]("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.screen.clicks[2]("deny")
+    await bench.presenter.close(leave_unknown=True)
+    assert _summaries(bench) == ["Allow not confirmed: First", "Deny not confirmed: Second"]
+    assert len(bench.decisions.received) == 1
+
+
+@pytest.mark.parametrize("outcome", [CONFIRMED, ApprovalRefused("too late")])
+async def test_an_answer_that_comes_during_close_counts(
+    bench: Bench, outcome: DecisionOutcome | Exception
+) -> None:
+    """The decision is not in doubt then, so nothing has to stay."""
+    bench.decisions.answers.clear()
+    bench.decisions.outcome, bench.decisions.finishes = outcome, True
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.screen.delay = 0.002  # it has shown the doubt before the answer comes
+    await bench.presenter.close(leave_unknown=True)
+    assert not bench.screen.shown
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+
+
+async def test_nothing_changes_on_the_screen_after_close(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The caller disconnects the notifier then, and an answer must not connect it again."""
+    monkeypatch.setattr("terok_clearance.notifications.approvals._CLOSE_TIMEOUT_S", 0.002)
+    bench.decisions.answers.clear()
+    bench.decisions.finishes = True
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    await bench.presenter.close(leave_unknown=True)
+    await settled()
+    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+
+
+async def test_a_cancelled_close_still_says_what_is_not_confirmed(bench: Bench) -> None:
+    """The application may be in more of a hurry than the desktop."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.screen.responds.clear()
+    closing = asyncio.create_task(bench.presenter.close(leave_unknown=True))
+    await asyncio.sleep(0)
+    closing.cancel()
+    await asyncio.wait([closing])
+    bench.screen.responds.set()
+    await eventually(lambda: bench.screen.only["summary"] == "Allow not confirmed: First")
+
+
+async def test_close_takes_an_unconfirmed_decision_away_by_default(bench: Bench) -> None:
+    """A presenter whose source has ended leaves nothing behind."""
+    await bench.show(_decided(ApprovalState.UNKNOWN))
+    await bench.presenter.close()
+    assert not bench.screen.shown
+
+
+# ── many questions ────────────────────────────────────────────────────
+
+
+MANY = [ApprovalRequest(f"request-{n}", f"No. {n}", f"revision-{n}") for n in range(1, 7)]
+
+
+@pytest.fixture
+async def crowd() -> AsyncIterator[Bench]:
+    """A bench that asks two questions at a time."""
+    screen, decisions = Screen(), Decisions()
+    options = {"max_questions": 2, "more_hint": "To see them all: list"}
+    bench = Bench(screen, decisions, _presenter(screen, decisions, **options))
+    yield bench
+    await bench.presenter.close()
+
+
+def _summaries(bench: Bench) -> list[str]:
+    """What is on the screen, the oldest first."""
+    return [shown["summary"] for _, shown in sorted(bench.screen.shown.items())]
+
+
+HINT = "More requests are waiting"
+
+
+async def test_only_a_few_questions_are_asked_at_a_time(crowd: Bench) -> None:
+    """The oldest come first, and one notification says that there are more."""
+    await crowd.show(*MANY[:2])
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+    await crowd.show(*MANY)
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2", HINT]
+    assert crowd.screen.shown[3]["body"] == "To see them all: list"
+
+
+async def test_an_answer_makes_room_for_the_next_question(crowd: Bench) -> None:
+    """The next question does not wait for the outcome, and the hint goes with the last one."""
+    crowd.decisions.answers.clear()
+    await crowd.show(*MANY[:4])
+    crowd.screen.clicks[1]("allow")
+    await eventually(lambda: "Pending: No. 3" in _summaries(crowd))
+    assert _summaries(crowd) == ["Allowing: No. 1", "Pending: No. 2", HINT, "Pending: No. 3"]
+    crowd.screen.clicks[2]("deny")
+    await eventually(lambda: HINT not in _summaries(crowd))
+    assert _summaries(crowd)[-1] == "Pending: No. 4"
+
+
+async def test_a_question_on_the_screen_stays_there(crowd: Bench) -> None:
+    """A refused decision asks again, although its place was taken."""
+    crowd.decisions.outcome = ApprovalRefused("busy")
+    await crowd.show(*MANY[:3])
+    crowd.screen.clicks[1]("allow")
+    await settled()
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2", "Pending: No. 3"]
+
+
+async def test_a_question_that_was_never_asked_ends_silently(crowd: Bench) -> None:
+    """Decisions made elsewhere on waiting questions do not fill the screen."""
+    await crowd.show(*MANY)
+    decided = [replace(r, state=ApprovalState.APPLIED, action="deny") for r in MANY[2:]]
+    await crowd.show(*MANY[:2], *decided)
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+
+
+async def test_a_dismissed_question_makes_room_for_the_next(crowd: Bench) -> None:
+    """It stays away, and a repeat waits for a place like every other question."""
+    await crowd.show(*MANY[:3])
+    crowd.screen.dismiss("Pending: No. 1")
+    await settled()
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3"]
+    await crowd.show(*MANY[:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3"]
+    repeated = replace(MANY[0], reports=2)
+    await crowd.show(repeated, *MANY[1:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3", HINT]
+    await crowd.show(repeated, MANY[2])
+    assert _summaries(crowd) == ["Pending: No. 3", "Pending: No. 1"]
+
+
+async def test_a_question_that_ends_during_a_slow_update_is_not_shown(crowd: Bench) -> None:
+    """The desktop may still be busy with an older question when a waiting one is decided."""
+    await crowd.show(*MANY[:3])
+    crowd.screen.responds.clear()
+    asked_again = replace(MANY[0], revision="revision-9")
+    crowd.offer(asked_again, *MANY[1:3])
+    await asyncio.sleep(0.01)
+    decided = replace(MANY[2], state=ApprovalState.APPLIED, action="deny")
+    crowd.offer(asked_again, MANY[1], decided)
+    crowd.screen.responds.set()
+    await settled()
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+
+
+async def test_a_question_that_cannot_be_shown_takes_no_place(crowd: Bench) -> None:
+    """The others are asked instead, and it follows when there is a place again."""
+    crowd.screen.fails_for = "No. 1"
+    await crowd.show(*MANY[:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3"]
+    crowd.screen.fails_for = ""
+    await crowd.show(*MANY[:3])
+    assert _summaries(crowd) == ["Pending: No. 2", "Pending: No. 3", HINT]
+    await crowd.show(MANY[0], MANY[2])
+    assert _summaries(crowd) == ["Pending: No. 3", "Pending: No. 1"]
+
+
+@pytest.mark.parametrize("in_time", [True, False])
+async def test_a_question_that_was_never_shown_brings_no_confirmation(
+    crowd: Bench, in_time: bool
+) -> None:
+    """The decision was made elsewhere, before or after the desktop refused the question."""
+    crowd.screen.fails_for = "Pending"
+    crowd.screen.responds.clear()
+    crowd.offer(MANY[0])
+    await asyncio.sleep(0.01)
+    if not in_time:
+        crowd.screen.responds.set()
+        await settled()
+    crowd.offer(replace(MANY[0], state=ApprovalState.APPLIED, action="allow"))
+    crowd.screen.responds.set()
+    await settled()
+    assert not crowd.screen.shown
+
+
+async def test_a_question_whose_update_was_refused_still_goes(bench: Bench) -> None:
+    """The old text is still on the screen, so the end of the approval must reach it."""
+    await bench.show(PENDING)
+    bench.screen.fails_for = "Pending"
+    await bench.show(PENDING_AGAIN)
+    assert bench.screen.only["summary"] == "Pending: First"
+    await bench.show(replace(PENDING_AGAIN, state=ApprovalState.APPLIED, action="deny"))
+    assert bench.screen.only["summary"] == "Denied: First"
+
+
+async def test_a_request_without_words_holds_up_no_other(crowd: Bench) -> None:
+    """The application words one request at a time, and may fail for one of them."""
+    words = {request.subject: ApprovalPrompt(request.subject) for request in MANY[1:]}
+    crowd.presenter = _presenter(
+        crowd.screen, crowd.decisions, describe=words.__getitem__, max_questions=1
+    )
+    await crowd.show(*MANY[:2])
+    assert _summaries(crowd) == ["Pending: No. 2"]
+
+
+async def test_the_buttons_work_without_dismissals(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notifier that fails there must not leave buttons that do nothing."""
+    monkeypatch.delattr(Screen, "on_dismiss")
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+
+
+async def test_a_hint_that_did_not_go_is_closed_again(crowd: Bench) -> None:
+    """One failure of the desktop does not leave it on the screen for good."""
+    await crowd.show(*MANY[:3])
+    crowd.screen.fails_for = HINT
+    await crowd.show(*MANY[:2])
+    assert HINT in _summaries(crowd)
+    crowd.screen.fails_for = ""
+    await crowd.show(MANY[0])
+    assert _summaries(crowd) == ["Pending: No. 1"]
+
+
+async def test_close_takes_the_hint_away(crowd: Bench) -> None:
+    """The hint does not outlive the questions."""
+    await crowd.show(*MANY)
+    await crowd.presenter.close()
+    assert not crowd.screen.shown

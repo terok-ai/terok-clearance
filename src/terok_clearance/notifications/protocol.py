@@ -11,8 +11,8 @@ from typing import Any, Protocol, runtime_checkable
 class Notifier(Protocol):
     """Structural type for desktop notification backends.
 
-    Implementations must provide ``notify``, ``on_action``, ``close``, and
-    ``disconnect``.  ``DbusNotifier`` talks to a real session bus;
+    Implementations must provide ``notify``, ``on_action``, ``on_dismiss``,
+    ``close``, and ``disconnect``.  ``DbusNotifier`` talks to a real session bus;
     ``NullNotifier`` silently discards everything for headless environments.
     """
 
@@ -81,6 +81,16 @@ class Notifier(Protocol):
         Args:
             notification_id: ID returned by ``notify``.
             callback: Called with the ``action_id`` string when invoked.
+        """
+        ...
+
+    async def on_dismiss(self, notification_id: int, callback: Callable[[], None]) -> None:
+        """Register a callback for when the user dismisses a notification.
+
+        Args:
+            notification_id: ID returned by ``notify``.
+            callback: Called once.  A notification that ends in another way,
+                like by ``close``, does not call it.
         """
         ...
 

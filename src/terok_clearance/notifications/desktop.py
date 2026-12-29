@@ -52,6 +52,9 @@ BUS_NAME = "org.freedesktop.Notifications"
 OBJECT_PATH = "/org/freedesktop/Notifications"
 INTERFACE_NAME = "org.freedesktop.Notifications"
 
+#: How long a notification service may take to answer, or to start.
+_SERVICE_TIMEOUT_S = 10.0
+
 #: Hand-rolled introspection XML for the freedesktop Notifications
 #: interface — the only methods + signals our notifier touches.  Used
 #: instead of a runtime ``bus.introspect()`` because the spec is fixed
@@ -78,6 +81,12 @@ _NOTIFICATIONS_INTROSPECTION_XML = """\
       <arg type="a{sv}" name="hints" direction="in"/>
       <arg type="i" name="expire_timeout" direction="in"/>
       <arg type="u" name="id" direction="out"/>
+    </method>
+    <method name="GetServerInformation">
+      <arg type="s" name="name" direction="out"/>
+      <arg type="s" name="vendor" direction="out"/>
+      <arg type="s" name="version" direction="out"/>
+      <arg type="s" name="spec_version" direction="out"/>
     </method>
     <method name="CloseNotification">
       <arg type="u" name="id" direction="in"/>
@@ -228,6 +237,8 @@ class DbusNotifier:
         self._app_icon = app_icon
         self._conn: _Connection | None = None
         self._callbacks: dict[int, Callable[[str], None]] = {}
+        self._dismissals: dict[int, Callable[[], None]] = {}
+        self._open: set[int] = set()
         self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
@@ -320,6 +331,15 @@ class DbusNotifier:
                 "DbusNotifier connected as %r — ActionInvoked / NotificationClosed subscribed",
                 self._app_name,
             )
+
+    async def check_service(self) -> None:
+        """Raise unless a notification service answers.  The bus starts it if it can."""
+        await self.connect()
+        try:
+            async with asyncio.timeout(_SERVICE_TIMEOUT_S):
+                await cast(_Connection, self._conn).interface.call_get_server_information()
+        except TimeoutError as exc:
+            raise TimeoutError(f"no answer after {_SERVICE_TIMEOUT_S:g} s") from exc
 
     async def _add_signal_match(self, bus: MessageBus) -> None:
         """Register our signal match rule with the bus daemon.
@@ -452,9 +472,13 @@ class DbusNotifier:
         _log.info("ActionInvoked id=%d action=%r — dispatching", notification_id, action_key)
         callback(action_key)
 
-    def _handle_closed(self, notification_id: int, _reason: int) -> None:
-        """Remove the callback for a closed notification."""
+    def _handle_closed(self, notification_id: int, reason: int) -> None:
+        """Forget a closed notification, and pass on a dismissal."""
+        self._open.discard(notification_id)
         self._callbacks.pop(notification_id, None)
+        dismissed = self._dismissals.pop(notification_id, None)
+        if dismissed and reason == CloseReason.DISMISSED:
+            dismissed()
 
     async def notify(
         self,
@@ -502,6 +526,9 @@ class DbusNotifier:
         )
         # The one it replaces was on the screen until now, and its buttons worked.
         self._callbacks.pop(replaces_id, None)
+        self._dismissals.pop(replaces_id, None)
+        self._open.discard(replaces_id)
+        self._open.add(notification_id)
         return notification_id
 
     async def on_action(
@@ -517,15 +544,30 @@ class DbusNotifier:
         """
         self._callbacks[notification_id] = callback
 
+    async def on_dismiss(  # NOSONAR S7503 - the protocol is async
+        self,
+        notification_id: int,
+        callback: Callable[[], None],
+    ) -> None:
+        """Register a callback for when the user dismisses a notification.
+
+        Args:
+            notification_id: ID returned by ``notify``.
+            callback: Called once, unless the notification ends in another way.
+        """
+        self._dismissals[notification_id] = callback
+
     async def close(self, notification_id: int) -> None:
-        """Close an active notification.
+        """Close a notification, unless it is gone already.
 
         Args:
             notification_id: ID returned by ``notify``.
         """
         self._callbacks.pop(notification_id, None)
-        if self._conn is not None:
+        self._dismissals.pop(notification_id, None)
+        if self._conn is not None and notification_id in self._open:
             await self._conn.interface.call_close_notification(notification_id)
+            self._open.discard(notification_id)
 
     async def disconnect(self) -> None:
         """Tear down the session-bus connection."""
@@ -541,3 +583,5 @@ class DbusNotifier:
         conn.bus.disconnect()
         self._conn = None
         self._callbacks.clear()
+        self._dismissals.clear()
+        self._open.clear()
