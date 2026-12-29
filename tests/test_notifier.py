@@ -371,16 +371,31 @@ class TestDbusNotifierActions:
             notifier._handle_closed(7, reason)
             assert dismissed.call_count == (reason is CloseReason.DISMISSED)
 
-    async def test_closing_what_is_gone_is_no_error(self, mock_bus: MagicMock):
+    @pytest.mark.parametrize("reason", CloseReason)
+    async def test_what_is_gone_is_not_closed(self, mock_bus: MagicMock, reason: CloseReason):
+        """A desktop may answer with an error then."""
         iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
-        iface.call_close_notification = AsyncMock(side_effect=DBusError("a.b.Gone", ""))
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()
-            await notifier.connect()
+            nid = await notifier.notify("hello")
+            notifier._handle_closed(nid, reason)
+            await notifier.close(nid)
+            iface.call_close_notification.assert_not_called()
+
+    async def test_a_close_that_failed_can_be_repeated(self, mock_bus: MagicMock):
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_close_notification = AsyncMock(side_effect=[DBusError("a.b.Busy", "busy"), None])
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            nid = await notifier.notify("hello")
             dismissed = MagicMock()
-            await notifier.on_dismiss(7, dismissed)
-            await notifier.close(7)
-            notifier._handle_closed(7, CloseReason.DISMISSED)
+            await notifier.on_dismiss(nid, dismissed)
+            with pytest.raises(DBusError, match="busy"):
+                await notifier.close(nid)
+            for _ in range(2):
+                await notifier.close(nid)
+            assert iface.call_close_notification.await_count == 2
+            notifier._handle_closed(nid, CloseReason.DISMISSED)
             dismissed.assert_not_called()
 
     async def test_handle_closed_removes_callback(self, mock_bus: MagicMock):
@@ -393,12 +408,12 @@ class TestDbusNotifierActions:
     async def test_close_removes_callback_and_calls_dbus(self, mock_bus: MagicMock):
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()
-            await notifier.connect()
-            await notifier.on_action(7, MagicMock())
-            await notifier.close(7)
-            assert 7 not in notifier._callbacks
+            nid = await notifier.notify("hello")
+            await notifier.on_action(nid, MagicMock())
+            await notifier.close(nid)
+            assert nid not in notifier._callbacks
             iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
-            iface.call_close_notification.assert_awaited_once_with(7)
+            iface.call_close_notification.assert_awaited_once_with(nid)
 
 
 def _signal_msg(member: str, body: list, *, sender: str = ":1.30") -> MagicMock:

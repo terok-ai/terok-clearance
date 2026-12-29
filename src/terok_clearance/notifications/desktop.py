@@ -15,7 +15,6 @@ from typing import Any, cast
 from dbus_fast import Message, MessageType
 from dbus_fast.aio import MessageBus
 from dbus_fast.auth import AuthExternal
-from dbus_fast.errors import DBusError
 from dbus_fast.introspection import Node as _IntrospectionNode
 from terok_util import host_uid
 
@@ -239,6 +238,7 @@ class DbusNotifier:
         self._conn: _Connection | None = None
         self._callbacks: dict[int, Callable[[str], None]] = {}
         self._dismissals: dict[int, Callable[[], None]] = {}
+        self._open: set[int] = set()
         self._connect_lock = asyncio.Lock()
 
     async def connect(self) -> None:
@@ -473,7 +473,8 @@ class DbusNotifier:
         callback(action_key)
 
     def _handle_closed(self, notification_id: int, reason: int) -> None:
-        """Remove the callbacks for a closed notification, and pass on a dismissal."""
+        """Forget a closed notification, and pass on a dismissal."""
+        self._open.discard(notification_id)
         self._callbacks.pop(notification_id, None)
         dismissed = self._dismissals.pop(notification_id, None)
         if dismissed and reason == CloseReason.DISMISSED:
@@ -525,6 +526,9 @@ class DbusNotifier:
         )
         # The one it replaces was on the screen until now, and its buttons worked.
         self._callbacks.pop(replaces_id, None)
+        self._dismissals.pop(replaces_id, None)
+        self._open.discard(replaces_id)
+        self._open.add(notification_id)
         return notification_id
 
     async def on_action(
@@ -540,7 +544,11 @@ class DbusNotifier:
         """
         self._callbacks[notification_id] = callback
 
-    async def on_dismiss(self, notification_id: int, callback: Callable[[], None]) -> None:
+    async def on_dismiss(  # NOSONAR S7503 - the protocol is async
+        self,
+        notification_id: int,
+        callback: Callable[[], None],
+    ) -> None:
         """Register a callback for when the user dismisses a notification.
 
         Args:
@@ -550,19 +558,16 @@ class DbusNotifier:
         self._dismissals[notification_id] = callback
 
     async def close(self, notification_id: int) -> None:
-        """Close a notification.  One that is gone already is no error.
+        """Close a notification, unless it is gone already.
 
         Args:
             notification_id: ID returned by ``notify``.
         """
         self._callbacks.pop(notification_id, None)
         self._dismissals.pop(notification_id, None)
-        if self._conn is not None:
-            try:
-                await self._conn.interface.call_close_notification(notification_id)
-            except DBusError as exc:
-                # The specification asks for an error reply in this case.
-                _log.debug("notification %d is gone already: %s", notification_id, exc)
+        if self._conn is not None and notification_id in self._open:
+            await self._conn.interface.call_close_notification(notification_id)
+            self._open.discard(notification_id)
 
     async def disconnect(self) -> None:
         """Tear down the session-bus connection."""
@@ -579,3 +584,4 @@ class DbusNotifier:
         self._conn = None
         self._callbacks.clear()
         self._dismissals.clear()
+        self._open.clear()

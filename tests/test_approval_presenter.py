@@ -790,6 +790,26 @@ async def test_a_question_whose_update_was_refused_still_goes(bench: Bench) -> N
     assert bench.screen.only["summary"] == "Denied: First"
 
 
+async def test_a_request_without_words_holds_up_no_other(crowd: Bench) -> None:
+    """The application words one request at a time, and may fail for one of them."""
+    words = {request.subject: ApprovalPrompt(request.subject) for request in MANY[1:]}
+    crowd.presenter = _presenter(
+        crowd.screen, crowd.decisions, describe=words.__getitem__, max_questions=1
+    )
+    await crowd.show(*MANY[:2])
+    assert _summaries(crowd) == ["Pending: No. 2"]
+
+
+async def test_the_buttons_work_without_dismissals(
+    bench: Bench, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A notifier that fails there must not leave buttons that do nothing."""
+    monkeypatch.delattr(Screen, "on_dismiss")
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+
+
 async def test_a_hint_that_did_not_go_is_closed_again(crowd: Bench) -> None:
     """One failure of the desktop does not leave it on the screen for good."""
     await crowd.show(*MANY[:3])

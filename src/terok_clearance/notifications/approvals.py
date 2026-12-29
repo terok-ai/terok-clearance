@@ -236,11 +236,11 @@ class ApprovalPresenter[T]:
             self._changed = False
             waiting = False
             for request_id, row in tuple(self._rows.items()):
-                if self._has_to_wait(row):
-                    waiting = True
-                    continue
                 try:
-                    await self._show(row)
+                    if self._has_to_wait(row):
+                        waiting = True
+                    else:
+                        await self._show(row)
                 except Exception:
                     _log.exception("cannot show approval %s", request_id)
             try:
@@ -297,11 +297,11 @@ class ApprovalPresenter[T]:
                 row.shown = None
             raise
         row.shown = (revision, wanted)
-        await self._notifier.on_dismiss(row.notification_id, lambda: self._dismissed(row))
         if wanted["actions"]:
             await self._notifier.on_action(
                 row.notification_id, lambda action: self._choose(row, revision, action)
             )
+        await self._notifier.on_dismiss(row.notification_id, lambda: self._dismissed(row))
 
     def _left_behind(self, request: ApprovalRequest[T] | None) -> ApprovalRequest[T] | None:
         """What stays on the screen after closing: a decision that nobody has confirmed."""
@@ -309,7 +309,7 @@ class ApprovalPresenter[T]:
             return None
         if request.state is ApprovalState.APPLYING:
             detail = "Interrupted before the answer came."
-            return replace(request, state=ApprovalState.UNKNOWN, detail=detail)
+            request = replace(request, state=ApprovalState.UNKNOWN, detail=detail)
         return request if request.state is ApprovalState.UNKNOWN else None
 
     def _dismissed(self, row: _Row[T]) -> None:
