@@ -4,6 +4,7 @@
 """Tests for DbusNotifier — mocked dbus-fast interactions."""
 
 import asyncio
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -455,6 +456,29 @@ class TestDispatchSignal:
             # in the fixture); the signal arrives from a different peer.
             notifier._dispatch_signal(_signal_msg("ActionInvoked", [21, "allow"], sender=":1.999"))
             cb.assert_not_called()
+
+    async def test_relayed_signals_leave_one_line_in_the_log(
+        self, mock_bus: MagicMock, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """GNOME Shell broadcasts each signal, and its service sends us ours once more."""
+        caplog.set_level(logging.INFO)
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            await notifier.connect()
+            cb = MagicMock()
+            await notifier.on_action(21, cb)
+            caplog.clear()
+            for sender in (":1.16", ":1.30"):
+                for member, value in (
+                    ("ActivationToken", "token"),
+                    ("ActionInvoked", "allow"),
+                    ("NotificationClosed", 1),
+                ):
+                    notifier._dispatch_signal(_signal_msg(member, [21, value], sender=sender))
+            # Another application's notification: only the broadcast reaches us.
+            notifier._dispatch_signal(_signal_msg("ActionInvoked", [22, "allow"], sender=":1.16"))
+            cb.assert_called_once_with("allow")
+            assert caplog.messages == ["ActionInvoked id=21 action='allow' — dispatching"]
 
     async def test_signal_rejected_when_owner_not_yet_resolved(self, mock_bus: MagicMock) -> None:
         """If the bus hasn't populated the owner cache yet, drop the signal."""

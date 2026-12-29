@@ -304,7 +304,7 @@ class DbusNotifier:
                 # bus's handler list.  ``getattr`` defends against future
                 # dbus_fast renames of the private cache.
                 handler_count = len(getattr(bus, "_user_message_handlers", []))
-                _log.info(
+                _log.debug(
                     "registered _dispatch_signal — bus has %d user handler(s)",
                     handler_count,
                 )
@@ -345,7 +345,7 @@ class DbusNotifier:
                 reply.body,
             )
             return
-        _log.info("AddMatch accepted for %r", self._SIGNAL_MATCH_RULE)
+        _log.debug("AddMatch accepted for %r", self._SIGNAL_MATCH_RULE)
 
     def _dispatch_signal(self, msg: Message) -> None:
         """Filter incoming bus messages and dispatch the two we care about.
@@ -362,8 +362,10 @@ class DbusNotifier:
            on every reply we receive from the daemon, including the
            ``Notify`` we always make before the first action arrives,
            and kept current by the bus's ``NameOwnerChanged``
-           subscription).  Any mismatch is a local peer trying to
-           spoof a verdict — log + drop.
+           subscription).  Everything else is dropped: a local peer
+           could try to spoof a verdict.  Most of it is harmless.  GNOME
+           Shell broadcasts the signals of every application, and its
+           notification service then sends us our own.
 
         We do this in code rather than via a ``sender=`` clause on
         the AddMatch rule because match-rule sender filters resolve
@@ -373,10 +375,9 @@ class DbusNotifier:
         cache is the only source of truth that tracks the relay's
         unique name correctly.
 
-        INFO-level logging on every signal we accept gives the
-        operator a journald breadcrumb confirming the dispatch path
-        is alive — silent failure was diagnostic-hostile and turning
-        every popup-action investigation into a dbus-monitor session.
+        A button press that passes is logged at INFO, so the operator can
+        see in journald that the dispatch path is alive.  All other
+        traffic is logged at DEBUG, dropped signals included.
         """
         if (
             msg.message_type != MessageType.SIGNAL
@@ -389,7 +390,7 @@ class DbusNotifier:
         # is broken (e.g. the bus reader stalls or the message
         # handler isn't actually wired up) the absence of this log on
         # a click is the giveaway.
-        _log.info(
+        _log.debug(
             "notifications signal received: member=%r sender=%r body=%r",
             msg.member,
             msg.sender,
@@ -417,7 +418,7 @@ class DbusNotifier:
 
         See [`_dispatch_signal`][terok_clearance.notifications.desktop.DbusNotifier._dispatch_signal]
         for the threat model.  Returns ``True`` to authorize dispatch,
-        ``False`` to drop with a WARNING-level breadcrumb.
+        ``False`` to drop.
         """
         if self._conn is None:
             return False
@@ -427,21 +428,9 @@ class DbusNotifier:
         # because we always ``Notify`` first.  ``getattr`` defends
         # against future dbus_fast renames of the private cache.
         owners: Mapping[str, str] = getattr(self._conn.bus, "_name_owners", {})
-        expected = owners.get(BUS_NAME, "")
-        if not expected:
-            _log.warning(
-                "rejecting %s: bus has not resolved %r owner yet",
-                msg.member,
-                BUS_NAME,
-            )
-            return False
-        if msg.sender != expected:
-            _log.warning(
-                "rejecting %s from %r (expected %r — possible local-bus spoof)",
-                msg.member,
-                msg.sender,
-                expected,
-            )
+        owner = owners.get(BUS_NAME)
+        if owner is None or msg.sender != owner:
+            _log.debug("ignoring %s from %r, which is not %r", msg.member, msg.sender, owner)
             return False
         return True
 
