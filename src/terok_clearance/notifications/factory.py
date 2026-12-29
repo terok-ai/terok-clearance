@@ -49,6 +49,9 @@ class NullNotifier:
     async def on_action(self, *_args: Any, **_kw: Any) -> None:
         """Accept and discard an action callback registration."""
 
+    async def on_dismiss(self, *_args: Any, **_kw: Any) -> None:
+        """Accept and discard a dismissal callback registration."""
+
     async def close(self, *_args: Any, **_kw: Any) -> None:
         """Accept and discard a close request."""
 

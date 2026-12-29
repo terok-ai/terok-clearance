@@ -78,7 +78,8 @@ class _Row[T]:
     ``own`` is a decision made here, for as long as the source has no later
     word on it.  ``shown`` is the revision on the screen with the arguments of
     its ``notify``; they are empty until that has succeeded.  It is ``None``
-    while the approval has never been on the screen.
+    while the approval has never been on the screen.  ``notification_id`` is 0
+    while it is not there now, for example because the user dismissed it.
     """
 
     source: ApprovalRequest[T] | None
@@ -154,6 +155,8 @@ class ApprovalPresenter[T]:
             notify_applied: Whether a confirmed decision is shown as well.
             max_questions: How many approvals ask for an answer at a time.  The
                 others wait, the oldest first, and one notification says so.
+                GNOME 46 keeps three notifications of an application and drops
+                the oldest, so 2 is the most that works everywhere.
             more_hint: The text of that notification, like how to list them all.
         """
         self._notifier = notifier
@@ -204,23 +207,28 @@ class ApprovalPresenter[T]:
         process behind it.  A dropped decision is one of these.
         """
         self._closed, self._leave_unknown = True, leave_unknown
-        for row in self._rows.values():
-            if row.own and row.own.state is ApprovalState.APPLYING:
-                row.conclude(row.own, ApprovalState.UNKNOWN, "Interrupted before the answer came.")
         for decision in self._decisions:
             decision.cancel()
-        rendering = self._render_soon()
-        await asyncio.wait([rendering, *self._decisions], timeout=_CLOSE_TIMEOUT_S)
-        rendering.cancel()
+        self._render_soon()
+        try:
+            async with asyncio.timeout(_CLOSE_TIMEOUT_S):
+                while busy := self._unfinished():
+                    await asyncio.wait(busy)
+        except TimeoutError:
+            for task in self._unfinished():
+                task.cancel()
+
+    def _unfinished(self) -> set[asyncio.Task[None]]:
+        """The background tasks that still run."""
+        return {t for t in (self._rendering, *self._decisions) if t and not t.done()}
 
     # ── notifications ──────────────────────────────────────────────────
 
-    def _render_soon(self) -> asyncio.Task[None]:
+    def _render_soon(self) -> None:
         """Have one background task bring the notifications in line with the rows."""
         self._changed = True
         if self._rendering is None or self._rendering.done():
             self._rendering = asyncio.create_task(self._render())
-        return self._rendering
 
     async def _render(self) -> None:
         """Update each notification that says something else than its row, until none does."""
@@ -241,10 +249,14 @@ class ApprovalPresenter[T]:
                 _log.exception("cannot show that more approvals are waiting")
 
     def _has_to_wait(self, row: _Row[T]) -> bool:
-        """Whether the question of *row* is new, and there are enough on the screen."""
-        if self._max_questions is None or self._closed or row.shown or not row.asks:
+        """Whether the question of *row* is to come on the screen, and there are enough."""
+        request = row.request
+        if self._max_questions is None or self._closed or request is None or not row.asks:
             return False
-        return sum(bool(r.shown) and r.asks for r in self._rows.values()) >= self._max_questions
+        if row.notification_id or row.shown == (request.revision, self._notification(request)):
+            return False  # it is on the screen, or was dismissed and says nothing new
+        asked = sum(r.asks and r.notification_id != 0 for r in self._rows.values())
+        return asked >= self._max_questions
 
     async def _show_more(self, waiting: bool) -> None:
         """Say once that approvals are *waiting*, for as long as they do."""
@@ -260,14 +272,10 @@ class ApprovalPresenter[T]:
         """Send, replace or close the notification of one row.
 
         A new revision is sent even when it reads the same, because a button
-        decides only the revision it was shown for.  A confirmation only takes
-        the place of a question.
+        decides only the revision it was shown for.  A confirmation only follows
+        a question that was on the screen.
         """
-        request = row.request
-        if self._closed and not (
-            self._leave_unknown and request and request.state is ApprovalState.UNKNOWN
-        ):
-            request = None
+        request = self._left_behind(row.request) if self._closed else row.request
         if request is None or (
             request.state is ApprovalState.APPLIED
             and not (self._notify_applied and row.shown is not None)
@@ -289,10 +297,29 @@ class ApprovalPresenter[T]:
                 row.shown = None
             raise
         row.shown = (revision, wanted)
+        await self._notifier.on_dismiss(row.notification_id, lambda: self._dismissed(row))
         if wanted["actions"]:
             await self._notifier.on_action(
                 row.notification_id, lambda action: self._choose(row, revision, action)
             )
+
+    def _left_behind(self, request: ApprovalRequest[T] | None) -> ApprovalRequest[T] | None:
+        """What stays on the screen after closing: a decision that nobody has confirmed."""
+        if request is None or not self._leave_unknown:
+            return None
+        if request.state is ApprovalState.APPLYING:
+            detail = "Interrupted before the answer came."
+            return replace(request, state=ApprovalState.UNKNOWN, detail=detail)
+        return request if request.state is ApprovalState.UNKNOWN else None
+
+    def _dismissed(self, row: _Row[T]) -> None:
+        """Give the place of a notification that the user dismissed to the next question.
+
+        One that the desktop dropped keeps its place.  Otherwise a desktop with
+        little room would push out one question after the other.
+        """
+        row.notification_id = 0
+        self._render_soon()
 
     def _notification(self, request: ApprovalRequest[T]) -> dict[str, Any]:
         """Word one approval as arguments of ``notify``."""

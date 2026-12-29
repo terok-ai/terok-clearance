@@ -157,6 +157,9 @@ class CallbackNotifier:
         """Store the action callback for later invocation."""
         self._callbacks[notification_id] = callback
 
+    async def on_dismiss(self, notification_id: int, callback: Callable[[], None]) -> None:
+        """Accept a callback that is never called: a consumer cannot dismiss a view."""
+
     async def close(self, notification_id: int) -> None:
         """Retire a notification's action and tell the consumer to remove its view."""
         self._callbacks.pop(notification_id, None)

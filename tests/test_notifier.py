@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from dbus_fast.errors import DBusError
 
-from terok_clearance.notifications.desktop import DbusNotifier
+from terok_clearance.notifications.desktop import CloseReason, DbusNotifier
 from terok_clearance.notifications.factory import DesktopUnavailable, create_notifier
 
 
@@ -359,6 +359,29 @@ class TestDbusNotifierActions:
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()
             notifier._handle_action(999, "allow")  # should not raise
+
+    @pytest.mark.parametrize("reason", CloseReason)
+    async def test_only_a_dismissal_is_passed_on(self, mock_bus: MagicMock, reason: CloseReason):
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            await notifier.connect()
+            dismissed = MagicMock()
+            await notifier.on_dismiss(7, dismissed)
+            notifier._handle_closed(7, reason)
+            notifier._handle_closed(7, reason)
+            assert dismissed.call_count == (reason is CloseReason.DISMISSED)
+
+    async def test_closing_what_is_gone_is_no_error(self, mock_bus: MagicMock):
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_close_notification = AsyncMock(side_effect=DBusError("a.b.Gone", ""))
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            notifier = DbusNotifier()
+            await notifier.connect()
+            dismissed = MagicMock()
+            await notifier.on_dismiss(7, dismissed)
+            await notifier.close(7)
+            notifier._handle_closed(7, CloseReason.DISMISSED)
+            dismissed.assert_not_called()
 
     async def test_handle_closed_removes_callback(self, mock_bus: MagicMock):
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
