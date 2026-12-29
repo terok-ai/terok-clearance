@@ -1,111 +1,56 @@
 # SPDX-FileCopyrightText: 2026 Jiri Vyskocil
 # SPDX-License-Identifier: Apache-2.0
 
-"""Hub-side client for the verdict helper.
-
-One method: [`VerdictClient.apply`][terok_clearance.verdict.client.VerdictClient.apply] forwards a pre-validated
-``(container, dest, action)`` triple to the helper and returns
-``(ok, stderr_snippet)`` — the same shape the inline
-``_run_shield`` used to return before the split.  Keeps the hub's
-verdict dispatch code identical shape-wise; the only change is that
-the shield exec happens in another process with different hardening.
-
-The connection is opened lazily and reused across verdicts so a
-flurry of clicks doesn't pay a per-call connect cost.  If the helper
-restarts out from under us, the next call reconnects.
-"""
+"""The hub's side of the verdict helper."""
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
-import logging
 from pathlib import Path
 
-from asyncvarlink import (
-    VarlinkClientProtocol,
-    VarlinkInterfaceProxy,
-    VarlinkTransport,
-    connect_unix_varlink,
-)
+from asyncvarlink import VarlinkInterfaceProxy
 
-from terok_clearance.verdict.interface import Verdict1Interface
+from terok_clearance.domain.approvals import ApprovalRefused, DecisionOutcome
+from terok_clearance.domain.events import VerdictAction
+from terok_clearance.verdict.interface import Verdict1Interface, VerdictRefused
 from terok_clearance.verdict.socket import default_verdict_socket_path
+from terok_clearance.wire.connections import Connections
 
-_log = logging.getLogger(__name__)
+#: How long the helper may take to answer: a little more than it gives shield.
+_HELPER_TIMEOUT_S = 15.0
 
 
 class VerdictClient:
-    """Call ``Apply`` on the verdict helper over its unix varlink socket.
+    """Have the verdict helper run ``terok-shield``, one verdict after the other.
 
-    Lazy-connecting: the first [`apply`][terok_clearance.verdict.client.VerdictClient.apply] opens the transport; a
-    dropped connection reconnects on the next call.  Safe under
-    concurrent verdicts on one instance — asyncvarlink serialises
-    per-connection replies anyway, and the reconnect lock keeps two
-    callers from racing into the helper socket together.
+    Shield lets one change at a time through to a container's rules.  A verdict
+    that only waited for that would use up its own time.
     """
 
     def __init__(self, *, socket_path: Path | None = None) -> None:
-        """Remember the socket; default to [`default_verdict_socket_path`][terok_clearance.verdict.client.default_verdict_socket_path]."""
-        self._socket_path = socket_path or default_verdict_socket_path()
-        self._transport: VarlinkTransport | None = None
-        self._proxy: VarlinkInterfaceProxy | None = None
-        self._connect_lock = asyncio.Lock()
+        """Remember the helper's socket; the default is [`default_verdict_socket_path`][terok_clearance.verdict.socket.default_verdict_socket_path]."""
+        self._connections = Connections(socket_path or default_verdict_socket_path())
+        self._turn = asyncio.Lock()
 
-    async def apply(self, container: str, dest: str, action: str) -> tuple[bool, str]:
-        """Run one verdict via the helper; return ``(ok, stderr_snippet)``.
+    async def apply(self, container: str, dest: str, action: VerdictAction) -> DecisionOutcome:
+        """Run one verdict, once.
 
-        Returns ``(False, reason)`` if the helper is unreachable,
-        matching the shape callers used to get from the inline shield
-        exec.  Upstream error translation (``ShieldCliFailed``) still
-        happens in the hub.
+        Raises [`ApprovalRefused`][terok_clearance.ApprovalRefused] when it had
+        no effect: shield refused it, or the helper cannot be reached.
         """
-        for attempt in (1, 2):
+
+        async def ask(helper: VarlinkInterfaceProxy) -> DecisionOutcome:
             try:
-                await self._ensure_connected()
-                # ``_ensure_connected`` guarantees ``_proxy`` is bound on
-                # return; the explicit check is for mypy.
-                if self._proxy is None:
-                    return False, "verdict helper unreachable: proxy not bound"
-                reply = await self._proxy.Apply(
-                    container=container,
-                    dest=dest,
-                    action=action,
-                )
-                return bool(reply["ok"]), str(reply.get("stderr", ""))
-            except (ConnectionResetError, BrokenPipeError, OSError) as exc:
-                # One auto-reconnect covers "helper restarted after our
-                # last call"; a second failure is genuinely unreachable.
-                _log.info("verdict helper unreachable (%s, attempt %d)", exc, attempt)
-                await self._disconnect()
-                if attempt == 2:
-                    return False, f"verdict helper unreachable: {exc}"
-        return False, "verdict helper unreachable"
+                reply = await helper.Apply(container=container, dest=dest, action=action)
+            except VerdictRefused as exc:
+                raise ApprovalRefused(str(exc)) from exc
+            return DecisionOutcome(reply["ok"], reply["stderr"])
+
+        async with self._turn:
+            return await self._connections.decide(
+                Verdict1Interface, ask, timeout_s=_HELPER_TIMEOUT_S
+            )
 
     async def stop(self) -> None:
-        """Close the helper connection; no-op when not connected."""
-        await self._disconnect()
-
-    async def _ensure_connected(self) -> None:
-        """Open the socket + build the proxy if we don't have one already."""
-        if self._proxy is not None:
-            return
-        async with self._connect_lock:
-            # Double-checked locking: another task may have raced and set
-            # ``_proxy`` between the first check and the lock acquisition.
-            if self._proxy is not None:
-                return  # type: ignore[unreachable]
-            transport, proto = await connect_unix_varlink(
-                VarlinkClientProtocol, str(self._socket_path)
-            )
-            self._transport = transport
-            self._proxy = proto.make_proxy(Verdict1Interface)
-
-    async def _disconnect(self) -> None:
-        """Drop the cached transport + proxy; next call reconnects."""
-        transport = self._transport
-        self._transport = None
-        self._proxy = None
-        if transport is not None:
-            with contextlib.suppress(Exception):
-                transport.close()
+        """Start no more verdicts; one that shield is running goes on."""
+        self._connections.close()

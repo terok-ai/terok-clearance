@@ -479,6 +479,7 @@ class DbusNotifier:
         project: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
         task_id: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
         task_name: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
+        state: str = "",  # noqa: ARG002 - protocol kwarg ignored by desktop
     ) -> int:
         """Send a desktop notification.
 
@@ -497,7 +498,7 @@ class DbusNotifier:
         for action_id, label in actions:
             actions_flat.extend((action_id, label))
 
-        return await conn.interface.call_notify(
+        notification_id = await conn.interface.call_notify(
             self._app_name,
             replaces_id,
             app_icon or _default_app_icon(),
@@ -507,6 +508,9 @@ class DbusNotifier:
             dict(hints) if hints is not None else {},
             timeout_ms,
         )
+        # The one it replaces was on the screen until now, and its buttons worked.
+        self._callbacks.pop(replaces_id, None)
+        return notification_id
 
     async def on_action(
         self,

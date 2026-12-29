@@ -5,7 +5,7 @@
 
 Spins a [`ClearanceHub`][terok_clearance.ClearanceHub] on a throwaway unix socket in a
 per-test-temp directory, points a [`ClearanceClient`][terok_clearance.ClearanceClient] at it, and
-exercises the full Subscribe + Verdict round-trips.  The reader→hub
+exercises both streams and the calls.  The reader→hub
 side is driven by a raw unix-socket writer (mimicking terok-shield's
 ``SocketEmitter``) so the tests don't depend on any real reader
 subprocess.
@@ -17,24 +17,27 @@ binary is spawned.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import socket
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import terok_clearance.client.client as client_module
 from terok_clearance.client.client import (
     ClearanceClient,
     container_mutes,
     set_container_mute,
 )
 from terok_clearance.client.subscriber import EventSubscriber
+from terok_clearance.domain.approvals import ApprovalRefused, DecisionOutcome
+from terok_clearance.domain.events import ClearanceEvent
 from terok_clearance.hub.server import ClearanceHub
-from terok_clearance.wire.errors import UnknownContainer
+from terok_clearance.wire.interface import ShieldApproval, UnknownContainer
 
 from .conftest import (
     CONTAINER,
@@ -43,433 +46,98 @@ from .conftest import (
     CONTAINER_SHORT_ID,
     DEST_IP,
     DOMAIN,
+    DOMAIN_ALT,
     OTHER_SHORT_ID,
     TIER_REFUSAL_ADVICE,
     TIER_REFUSAL_STDERR,
+    eventually,
+    open_sockets,
 )
 
 # ── Fixtures ──────────────────────────────────────────────────────────
 
 
-async def _stub_shield_ok(*args, **kwargs) -> tuple[bool, str]:  # noqa: ANN002,ANN003
-    return True, ""
+@dataclass
+class _Received:
+    """What the two callbacks of a client were given, in order."""
+
+    events: list[ClearanceEvent] = field(default_factory=list)
+    approvals: list[list[ShieldApproval] | None] = field(default_factory=list)
+
+    async def on_event(self, event: ClearanceEvent) -> None:
+        """Take one event."""
+        self.events.append(event)
+
+    async def on_approvals(self, approvals: list[ShieldApproval] | None) -> None:
+        """Take the present approvals."""
+        self.approvals.append(approvals)
+
+    async def approval(self, **expected: object) -> ShieldApproval:
+        """Wait until the hub holds one approval, with the *expected* fields, and return it."""
+
+        def holds() -> bool:
+            now = self.approvals[-1] if self.approvals else None
+            return len(now or ()) == 1 and all(
+                getattr(now[0], name) == value for name, value in expected.items()
+            )
+
+        await eventually(holds)
+        return self.approvals[-1][0]
+
+    async def event(self, type_: str) -> None:
+        """Wait until the last event is a *type_*."""
+        await eventually(lambda: self.events and self.events[-1].type == type_)
 
 
-async def _stub_shield_fail(*args, **kwargs) -> tuple[bool, str]:  # noqa: ANN002,ANN003
-    return False, "nft lock"
+async def _start_hub(runtime_dir: Path, **options: object) -> ClearanceHub:
+    """Start a [`ClearanceHub`][terok_clearance.ClearanceHub] with a stubbed shield exec."""
+    h = ClearanceHub(
+        clearance_socket=runtime_dir / "clearance.sock",
+        reader_socket=runtime_dir / "reader.sock",
+        **options,
+    )
+    h._verdict_client.apply = AsyncMock(return_value=DecisionOutcome(True))
+    await h.start()
+    return h
+
+
+async def _connected(hub: ClearanceHub) -> None:
+    """Wait until *hub* serves an event stream, so that no event can be missed."""
+    await eventually(lambda: hub._subscribers)
 
 
 @pytest.fixture
 async def hub(private_runtime_dir: Path) -> AsyncIterator[ClearanceHub]:
-    """A started [`ClearanceHub`][terok_clearance.ClearanceHub] with a stubbed shield exec."""
-    h = ClearanceHub(
-        clearance_socket=private_runtime_dir / "clearance.sock",
-        reader_socket=private_runtime_dir / "reader.sock",
-    )
-    h._verdict_client.apply = _stub_shield_ok  # default: every verdict succeeds
-    await h.start()
+    """A started hub for any container, where every verdict succeeds."""
+    h = await _start_hub(private_runtime_dir)
     try:
         yield h
     finally:
-        with contextlib.suppress(Exception):
-            await h.stop()
+        await h.stop()
 
 
 @pytest.fixture
-async def client(hub: ClearanceHub) -> AsyncIterator[tuple[ClearanceClient, list]]:
-    """A connected [`ClearanceClient`][terok_clearance.ClearanceClient] + a list that collects its events."""
-    received: list = []
-
-    async def on_event(event) -> None:  # noqa: ANN001
-        received.append(event)
-
+async def client(hub: ClearanceHub) -> AsyncIterator[tuple[ClearanceClient, _Received]]:
+    """A connected [`ClearanceClient`][terok_clearance.ClearanceClient] + what it has received."""
+    received = _Received()
     c = ClearanceClient(socket_path=hub._clearance_socket)
-    await c.start(on_event)
-    # Give the Subscribe() call a moment to register on the hub.
-    await asyncio.sleep(0.05)
+    await c.start(received.on_event, on_approvals=received.on_approvals)
+    await _connected(hub)
     try:
         yield c, received
     finally:
-        with contextlib.suppress(Exception):
-            await c.stop()
+        await c.stop()
 
 
-def _emit_reader_event(sock_path: Path, payload: dict) -> None:
-    """Write one JSON line to the hub's reader socket — same shape the real reader uses."""
+def _emit_reader_event(sock_path: Path, *payloads: dict) -> None:
+    """Write JSON lines to the hub's reader socket — same shape the real reader uses."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect(str(sock_path))
-    s.sendall((json.dumps(payload) + "\n").encode())
+    s.sendall("".join(json.dumps(payload) + "\n" for payload in payloads).encode())
     s.close()
 
 
-# ── Subscribe round-trips ─────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_connection_blocked_reaches_subscriber(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """A reader 'pending' event surfaces as a connection_blocked ClearanceEvent."""
-    _, received = client
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:1",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": DOMAIN,
-        },
-    )
-    await asyncio.sleep(0.1)
-    assert any(e.type == "connection_blocked" for e in received)
-    block = next(e for e in received if e.type == "connection_blocked")
-    assert block.container == CONTAINER
-    assert block.request_id == f"{CONTAINER}:1"
-    assert block.domain == DOMAIN
-
-
-@pytest.mark.asyncio
-async def test_multiple_event_types_flow_through(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """Lifecycle + shield-state events land with the right discriminator."""
-    _, received = client
-    for payload in (
-        {"type": "container_started", "container": CONTAINER},
-        {"type": "shield_down", "container": CONTAINER},
-        {"type": "container_exited", "container": CONTAINER, "reason": "poststop"},
-    ):
-        _emit_reader_event(hub._reader_socket, payload)
-    await asyncio.sleep(0.1)
-    types = [e.type for e in received]
-    assert "container_started" in types
-    assert "shield_down" in types
-    assert "container_exited" in types
-
-
-# ── Verdict round-trips ───────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_verdict_success_returns_true_and_fans_out(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """Successful Verdict returns True + a verdict_applied event broadcasts."""
-    c, received = client
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:1",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": DOMAIN,
-        },
-    )
-    await asyncio.sleep(0.1)
-
-    ok = await c.verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow")
-    await asyncio.sleep(0.1)
-
-    assert ok is True
-    verdict_events = [e for e in received if e.type == "verdict_applied"]
-    assert len(verdict_events) == 1
-    assert verdict_events[0].ok is True
-    assert verdict_events[0].action == "allow"
-
-
-@pytest.mark.asyncio
-async def test_verdict_with_unknown_request_id_returns_false(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """Blind verdicts are refused at the hub and collapsed to False client-side."""
-    c, _ = client
-    ok = await c.verdict(CONTAINER, "never-seen:99", DOMAIN, "allow")
-    assert ok is False
-
-
-@pytest.mark.asyncio
-async def test_verdict_with_tuple_mismatch_returns_false(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """Request_id the hub emitted but for a different (container, dest) is refused."""
-    c, _ = client
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:1",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": DOMAIN,
-        },
-    )
-    await asyncio.sleep(0.1)
-
-    ok = await c.verdict("wrong-container", f"{CONTAINER}:1", DOMAIN, "allow")
-    assert ok is False
-
-
-@pytest.mark.asyncio
-async def test_verdict_with_invalid_action_returns_false(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """``action`` outside {allow, deny} is refused at the hub."""
-    c, _ = client
-    ok = await c.verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "maybe")
-    assert ok is False
-
-
-@pytest.mark.asyncio
-async def test_verdict_shield_failure_returns_false_and_fans_out_failure(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """Shield's non-zero exit raises on the caller AND fans out ok=False."""
-    hub._verdict_client.apply = _stub_shield_fail
-    c, received = client
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:1",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": DOMAIN,
-        },
-    )
-    await asyncio.sleep(0.1)
-
-    ok = await c.verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow")
-    await asyncio.sleep(0.1)
-
-    assert ok is False
-    verdict_events = [e for e in received if e.type == "verdict_applied"]
-    assert len(verdict_events) == 1
-    assert verdict_events[0].ok is False
-
-
-async def _eventually(condition: Callable[[], bool], *, timeout_s: float = 2.0) -> None:
-    """Poll *condition* until it holds: a varlink round trip signals nothing on completion."""
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + timeout_s
-    while not condition():
-        if loop.time() > deadline:
-            raise AssertionError(f"condition did not hold within {timeout_s}s")
-        await asyncio.sleep(0.01)
-
-
-@pytest.mark.asyncio
-async def test_a_tier_refusal_explains_itself_in_the_popup(hub: ClearanceHub) -> None:
-    """The security tier's "use an override" line reaches the operator, not just a log.
-
-    The whole path: the reader's prompt, the operator's Allow click, the
-    subscriber's ``Verdict`` (whose reply it never reads), shield's refusal,
-    and the hub's ``verdict_applied`` fan-out, which is what the failure
-    popup is drawn from.
-    """
-    hub._verdict_client.apply = AsyncMock(return_value=(False, TIER_REFUSAL_STDERR))
-    notifier = AsyncMock()
-    notifier.notify = AsyncMock(return_value=1)
-    subscriber = EventSubscriber(notifier, socket_path=hub._clearance_socket)
-    await subscriber.start()
-    try:
-        await _eventually(lambda: bool(hub._subscribers))
-        _emit_reader_event(
-            hub._reader_socket,
-            {
-                "type": "pending",
-                "container": CONTAINER,
-                "id": f"{CONTAINER}:1",
-                "dest": DEST_IP,
-                "port": 443,
-                "proto": 6,
-                "domain": DOMAIN,
-            },
-        )
-        await _eventually(lambda: notifier.on_action.await_count == 1)
-        click = notifier.on_action.await_args.args[1]
-        click("allow")
-        await _eventually(lambda: notifier.notify.await_count == 2)
-    finally:
-        await subscriber.stop()
-
-    title, body = notifier.notify.await_args.args[:2]
-    assert title == f"Allow failed: {DOMAIN}"
-    assert TIER_REFUSAL_ADVICE in body
-
-
-# ── Client lifecycle ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_verdict_before_start_returns_false() -> None:
-    """Calling ``verdict()`` without ``start()`` is a logged no-op."""
-    c = ClearanceClient(socket_path=Path("/dev/null"))
-    ok = await c.verdict(CONTAINER, f"{CONTAINER}:1", DOMAIN, "allow")
-    assert ok is False
-
-
-# ── Reconnect loop ────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_reconnects_after_hub_restart(private_runtime_dir: Path) -> None:
-    """Hub stops + restarts → client's Subscribe loop rebinds automatically."""
-    sock_path = private_runtime_dir / "clearance.sock"
-    reader_path = private_runtime_dir / "reader.sock"
-    hub_1 = ClearanceHub(clearance_socket=sock_path, reader_socket=reader_path)
-    hub_1._verdict_client.apply = _stub_shield_ok
-    await hub_1.start()
-
-    received: list = []
-
-    async def on_event(event) -> None:  # noqa: ANN001
-        received.append(event)
-
-    c = ClearanceClient(socket_path=sock_path)
-    await c.start(on_event)
-    await asyncio.sleep(0.05)
-
-    # Drop the hub, stand a fresh one up on the same path.
-    await hub_1.stop()
-    await asyncio.sleep(0.05)  # let the client's stream task observe the reset
-    hub_2 = ClearanceHub(clearance_socket=sock_path, reader_socket=reader_path)
-    hub_2._verdict_client.apply = _stub_shield_ok
-    await hub_2.start()
-
-    # Skip the client's back-off sleep so the test doesn't drag.
-    c.poke_reconnect()
-    for _ in range(50):
-        await asyncio.sleep(0.05)
-        if c._sub_proxy is not None:
-            break
-
-    _emit_reader_event(
-        reader_path,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:2",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": DOMAIN,
-        },
-    )
-    await asyncio.sleep(0.2)
-    try:
-        assert any(e.request_id == f"{CONTAINER}:2" for e in received)
-    finally:
-        with contextlib.suppress(Exception):
-            await c.stop()
-        with contextlib.suppress(Exception):
-            await hub_2.stop()
-
-
-@pytest.mark.asyncio
-async def test_poke_reconnect_is_noop_when_healthy(
-    client: tuple[ClearanceClient, list],
-) -> None:
-    """Poking a connected client must not disturb the live Subscribe() stream."""
-    c, _received = client
-    c.poke_reconnect()
-    await asyncio.sleep(0.05)
-    # The internal event was set, but nothing awaits it while the stream
-    # loop is inside Subscribe() — verify the client is still serviceable
-    # by issuing a verdict.  Any malformed teardown would surface here.
-    ok = await c.verdict(CONTAINER, f"{CONTAINER}:unknown", DOMAIN, "allow")
-    assert ok is False  # unknown request_id refusal
-
-
-@pytest.mark.asyncio
-async def test_event_callback_exception_is_logged_but_stream_survives(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
-) -> None:
-    """A raising callback doesn't kill the stream — next event still arrives."""
-    c, received = client
-    calls = {"n": 0}
-
-    async def flaky(event) -> None:  # noqa: ANN001
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise RuntimeError("first event blows up")
-        received.append(event)
-
-    c._on_event = flaky
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:1",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": "a.example",
-        },
-    )
-    await asyncio.sleep(0.1)
-    _emit_reader_event(
-        hub._reader_socket,
-        {
-            "type": "pending",
-            "container": CONTAINER,
-            "id": f"{CONTAINER}:2",
-            "dest": DEST_IP,
-            "port": 443,
-            "proto": 6,
-            "domain": "b.example",
-        },
-    )
-    await asyncio.sleep(0.1)
-    assert any(e.request_id == f"{CONTAINER}:2" for e in received)
-
-
-@pytest.mark.asyncio
-async def test_start_rollback_on_partial_connect_failure(tmp_path: Path) -> None:
-    """If the second transport dial fails, no live socket leaks behind."""
-    import terok_clearance.client.client as client_mod
-
-    sock = tmp_path / "clearance.sock"
-    first_transport = None
-    calls = {"n": 0}
-
-    async def flaky_connect(*args, **kwargs):  # noqa: ANN002,ANN003
-        nonlocal first_transport
-        calls["n"] += 1
-        if calls["n"] == 1:
-            # Succeed — the test wants this transport rolled back on failure.
-            # MagicMock for the transport because _close_transports calls
-            # ``t.close()`` synchronously; AsyncMock would produce an
-            # un-awaited coroutine warning.
-            first_transport = MagicMock()
-            return (first_transport, MagicMock())
-        raise OSError("simulated second-connect failure")
-
-    c = ClearanceClient(socket_path=sock)
-    with patch.object(client_mod, "connect_unix_varlink", flaky_connect):
-        with pytest.raises(OSError, match="simulated second-connect failure"):
-            await c.start(lambda _: None)
-
-    assert c._sub_transport is None
-    assert c._rpc_transport is None
-    assert first_transport is not None
-    first_transport.close.assert_called()
-
-
-# ── Mute: identity, read-back and failure semantics ───────────────────
-
-
-def _pending(request_id: str, container: str = CONTAINER_SHORT_ID) -> dict:
+def _pending(request_id: str, container: str = CONTAINER_SHORT_ID, domain: str = DOMAIN) -> dict:
     """A reader ``pending`` line keyed the way the shield reader keys it: by short id."""
     return {
         "type": "pending",
@@ -478,55 +146,355 @@ def _pending(request_id: str, container: str = CONTAINER_SHORT_ID) -> dict:
         "dest": DEST_IP,
         "port": 443,
         "proto": 6,
-        "domain": DOMAIN,
+        "domain": domain,
     }
 
 
-def _blocked_ids(received: list) -> list[str]:
-    """The request ids of every prompt a subscriber was shown."""
-    return [e.request_id for e in received if e.type == "connection_blocked"]
+# ── Streams ───────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_connection_blocked_reaches_subscriber(
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
+) -> None:
+    """A reader 'pending' event surfaces as an approval, and only as that."""
+    _, received = client
+    _emit_reader_event(
+        hub._reader_socket,
+        _pending(f"{CONTAINER}:1", CONTAINER),
+        {"type": "container_started", "container": CONTAINER},
+    )
+    block = (await received.approval(state="pending")).event
+    assert block.container == CONTAINER
+    assert block.request_id == f"{CONTAINER}:1"
+    assert block.domain == DOMAIN
+    await received.event("container_started")
+    assert len(received.events) == 1
+
+
+@pytest.mark.asyncio
+async def test_multiple_event_types_flow_through(
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
+) -> None:
+    """Lifecycle + shield-state events land with the right discriminator, in order."""
+    _, received = client
+    types = ["container_started", "shield_down", "container_exited"]
+    _emit_reader_event(
+        hub._reader_socket, *({"type": type_, "container": CONTAINER} for type_ in types)
+    )
+    await received.event("container_exited")
+    assert [e.type for e in received.events] == types
+
+
+# ── Decisions ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("outcome", "state"),
+    [(DecisionOutcome(True), "applied"), (DecisionOutcome(False, "nft lock"), "unknown")],
+)
+async def test_verdict_outcome_returns_and_fans_out(
+    hub: ClearanceHub,
+    client: tuple[ClearanceClient, _Received],
+    outcome: DecisionOutcome,
+    state: str,
+) -> None:
+    """The caller gets the outcome of shield, and every subscriber sees it."""
+    hub._verdict_client.apply = AsyncMock(return_value=outcome)
+    c, received = client
+    _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER}:1", CONTAINER))
+
+    assert await c.decide(await received.approval(), "allow") == outcome
+
+    await received.approval(state=state, action="allow", detail=outcome.detail)
+    hub._verdict_client.apply.assert_awaited_once_with(CONTAINER, DOMAIN, "allow")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrong", ["revision", "action"])
+async def test_verdict_that_fits_no_approval_is_refused(
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received], wrong: str
+) -> None:
+    """An old revision and an unknown action reach no shield."""
+    c, received = client
+    _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER}:1", CONTAINER))
+    asked = await received.approval()
+    if wrong == "revision":
+        asked = replace(asked, revision="of an earlier hub")
+
+    with pytest.raises(ApprovalRefused):
+        await c.decide(asked, "maybe" if wrong == "action" else "allow")
+
+    hub._verdict_client.apply.assert_not_awaited()
+    await received.approval(state="pending")
+
+
+@pytest.mark.asyncio
+async def test_a_tier_refusal_explains_itself_in_the_popup(hub: ClearanceHub) -> None:
+    """The security tier's "use an override" line reaches the operator, not just a log.
+
+    The whole path: the reader's prompt, the operator's Allow click, the
+    subscriber's ``Decide``, shield's refusal, and the hub's approval, which
+    is pending again and can be answered once more.
+    """
+    hub._verdict_client.apply = AsyncMock(side_effect=ApprovalRefused(TIER_REFUSAL_STDERR))
+    notifier = AsyncMock()
+    notifier.notify = AsyncMock(return_value=1)
+    subscriber = EventSubscriber(notifier, socket_path=hub._clearance_socket)
+    await subscriber.start()
+    try:
+        _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER}:1", CONTAINER))
+        await eventually(lambda: notifier.on_action.await_count)
+        click = notifier.on_action.await_args.args[1]
+        click("allow")
+        await eventually(lambda: TIER_REFUSAL_ADVICE in notifier.notify.await_args.kwargs["body"])
+        popup = notifier.notify.await_args.kwargs
+    finally:
+        await subscriber.stop()
+
+    assert popup["summary"] == f"Blocked: {DOMAIN}"
+    assert [action for action, _ in popup["actions"]] == ["allow", "deny"]
+
+
+# ── Client lifecycle ──────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_start_without_a_hub_raises_and_leaves_nothing(tmp_path: Path) -> None:
+    """A hub that is down at the start is an error, and no stream keeps trying."""
+    tasks, sockets = asyncio.all_tasks(), open_sockets()
+    c = ClearanceClient(socket_path=tmp_path / "absent.sock")
+
+    with pytest.raises(OSError):
+        await c.start(AsyncMock(), on_approvals=AsyncMock())
+
+    assert asyncio.all_tasks() == tasks
+    assert open_sockets() == sockets
+
+
+@pytest.mark.asyncio
+async def test_stop_ends_the_streams_and_the_calls(
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
+) -> None:
+    """After ``stop`` nothing of the client runs, and a verdict on its way is not confirmed."""
+    c, received = client
+    _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER}:1", CONTAINER))
+    asked = await received.approval()
+    release = asyncio.Event()
+
+    async def slow(*_: str) -> DecisionOutcome:
+        await release.wait()
+        return DecisionOutcome(True)
+
+    hub._verdict_client.apply = slow
+    decision = asyncio.create_task(c.decide(asked, "allow"))
+    await received.approval(state="applying")
+
+    await c.stop()
+
+    async with asyncio.timeout(1):
+        assert not (await decision).ok
+    release.set()
+    await eventually(lambda: not _client_tasks())
+
+
+@pytest.mark.asyncio
+async def test_stop_during_the_start_leaves_no_stream(hub: ClearanceHub) -> None:
+    """A client that is stopped while it connects does not come to life afterwards."""
+    c = ClearanceClient(socket_path=hub._clearance_socket)
+    starting = asyncio.create_task(c.start(AsyncMock(), on_approvals=AsyncMock()))
+    stopping = asyncio.create_task(c.stop())
+    await asyncio.gather(starting, stopping, return_exceptions=True)
+    try:
+        assert not _client_tasks()
+    finally:
+        await c.stop()
+
+
+def _client_tasks() -> list[asyncio.Task]:
+    """The tasks that run code of a client."""
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if task.get_coro().__qualname__.startswith("ClearanceClient.")
+    ]
+
+
+# ── Reconnect loop ────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_reconnects_after_hub_restart(
+    private_runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both streams find the next hub; there are no approvals in between, and all of them after."""
+    monkeypatch.setattr(client_module, "_FIRST_PAUSE_S", 0.01)
+    received = _Received()
+    hub_1 = await _start_hub(private_runtime_dir)
+    c = ClearanceClient(socket_path=hub_1._clearance_socket)
+    await c.start(received.on_event, on_approvals=received.on_approvals)
+    _emit_reader_event(hub_1._reader_socket, _pending(f"{CONTAINER}:1"))
+    await received.approval()
+
+    # Drop the hub, stand a fresh one up on the same path.
+    await hub_1.stop()
+    await eventually(lambda: received.approvals[-1] is None)
+    hub_2 = await _start_hub(private_runtime_dir)
+    try:
+        _emit_reader_event(
+            hub_2._reader_socket,
+            _pending(f"{CONTAINER}:2"),
+            _pending(f"{CONTAINER}:3", domain=DOMAIN_ALT),
+        )
+        await eventually(lambda: len(received.approvals[-1] or ()) == 2)
+        await _connected(hub_2)
+        _emit_reader_event(
+            hub_2._reader_socket, {"type": "container_started", "container": CONTAINER}
+        )
+        await received.event("container_started")
+    finally:
+        await c.stop()
+        await hub_2.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_that_worked_resets_the_pause(
+    private_runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a long outage, an idle hub that restarts is found as soon as after the first loss."""
+    monkeypatch.setattr(client_module, "_FIRST_PAUSE_S", 0.01)
+    monkeypatch.setattr(client_module, "_LONGEST_PAUSE_S", 60)
+    time = asyncio.get_running_loop().time
+    hub = await _start_hub(private_runtime_dir)
+    c = ClearanceClient(socket_path=hub._clearance_socket)
+    await c.start(AsyncMock())
+    try:
+        await _connected(hub)
+        await hub.stop()
+        outage = time() + 0.35  # by now the pause has grown to 0.32 s, and the next one is 0.64 s
+        await eventually(lambda: time() > outage)
+        hub = await _start_hub(private_runtime_dir)
+        await _connected(hub)
+
+        for _ in range(2):
+            await hub.stop()
+            hub = await _start_hub(private_runtime_dir)
+            async with asyncio.timeout(0.3):
+                await _connected(hub)
+    finally:
+        await c.stop()
+        await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_poke_reconnect_cuts_the_pause(
+    private_runtime_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A poke makes both streams try again at once, however long the pause still is."""
+    monkeypatch.setattr(client_module, "_FIRST_PAUSE_S", 60)
+    received = _Received()
+    hub = await _start_hub(private_runtime_dir)
+    c = ClearanceClient(socket_path=hub._clearance_socket)
+    await c.start(received.on_event, on_approvals=received.on_approvals)
+    try:
+        await _connected(hub)
+        await eventually(lambda: received.approvals)
+        await hub.stop()
+        await eventually(lambda: received.approvals[-1] is None)
+        hub = await _start_hub(private_runtime_dir)
+
+        c.poke_reconnect()
+
+        await _connected(hub)
+        await eventually(lambda: received.approvals[-1] == [])
+    finally:
+        await c.stop()
+        await hub.stop()
+
+
+@pytest.mark.asyncio
+async def test_poke_reconnect_is_noop_when_healthy(
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
+) -> None:
+    """Poking a connected client must not disturb its live streams."""
+    c, received = client
+    c.poke_reconnect()
+    _emit_reader_event(
+        hub._reader_socket,
+        {"type": "container_started", "container": CONTAINER},
+        _pending(f"{CONTAINER}:1"),
+    )
+    await received.event("container_started")
+    await received.approval()
+    assert None not in received.approvals
+
+
+@pytest.mark.asyncio
+async def test_callback_exception_is_logged_but_stream_survives(hub: ClearanceHub) -> None:
+    """A raising callback ends neither stream — what comes next still arrives."""
+    on_event = AsyncMock(side_effect=[RuntimeError("first event blows up"), None])
+    on_approvals = AsyncMock(side_effect=[RuntimeError("first list blows up"), None])
+    c = ClearanceClient(socket_path=hub._clearance_socket)
+    await c.start(on_event, on_approvals=on_approvals)
+    try:
+        await _connected(hub)
+        await eventually(lambda: on_approvals.await_count == 1)
+        _emit_reader_event(
+            hub._reader_socket,
+            {"type": "container_started", "container": CONTAINER},
+            {"type": "shield_up", "container": CONTAINER},
+            _pending(f"{CONTAINER}:1"),
+        )
+        await eventually(lambda: on_event.await_count == on_approvals.await_count == 2)
+        assert on_event.await_args.args[0].type == "shield_up"
+        assert len(on_approvals.await_args.args[0]) == 1
+    finally:
+        await c.stop()
+
+
+# ── Mute: identity, read-back and failure semantics ───────────────────
 
 
 @pytest.fixture
 async def container_hub(private_runtime_dir: Path) -> AsyncIterator[ClearanceHub]:
     """A started hub built for one container, as the supervisor builds it, seeded muted."""
-    h = ClearanceHub(
-        clearance_socket=private_runtime_dir / "clearance.sock",
-        reader_socket=private_runtime_dir / "reader.sock",
+    h = await _start_hub(
+        private_runtime_dir,
         container=CONTAINER_SHORT_ID,
         aliases=(CONTAINER_FULL_ID, CONTAINER_NAME),
         muted=[CONTAINER_SHORT_ID],
     )
-    h._verdict_client.apply = _stub_shield_ok
-    await h.start()
     try:
         yield h
     finally:
-        with contextlib.suppress(Exception):
-            await h.stop()
+        await h.stop()
 
 
 @pytest.mark.asyncio
 async def test_set_mute_stops_the_prompts_end_to_end(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
 ) -> None:
     """A muted container's refusal never reaches the subscriber; unmuting restores it."""
     c, received = client
 
     assert await c.set_mute(CONTAINER_SHORT_ID, True) is True
-    _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER_SHORT_ID}:1"))
-    await asyncio.sleep(0.1)
-    assert _blocked_ids(received) == []
+    _emit_reader_event(
+        hub._reader_socket,
+        _pending(f"{CONTAINER_SHORT_ID}:1"),
+        {"type": "container_started", "container": CONTAINER_SHORT_ID},
+    )
+    await received.event("container_started")
 
     assert await c.set_mute(CONTAINER_SHORT_ID, False) is False
     _emit_reader_event(hub._reader_socket, _pending(f"{CONTAINER_SHORT_ID}:2"))
-    await _eventually(lambda: bool(_blocked_ids(received)))
-    assert _blocked_ids(received) == [f"{CONTAINER_SHORT_ID}:2"]
+    approval = await received.approval()
+    assert (approval.event.request_id, approval.reports) == (f"{CONTAINER_SHORT_ID}:2", 1)
 
 
 @pytest.mark.asyncio
 async def test_client_reads_the_mute_set_back(
-    hub: ClearanceHub, client: tuple[ClearanceClient, list]
+    hub: ClearanceHub, client: tuple[ClearanceClient, _Received]
 ) -> None:
     """``mutes()`` reports the hub's state in the keys events carry."""
     c, _ = client
@@ -547,45 +515,61 @@ async def test_set_mute_without_a_connection_is_unknown(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_set_mute_refused_by_the_hub_is_unknown(tmp_path: Path) -> None:
+async def test_set_mute_refused_by_the_hub_is_unknown(container_hub: ClearanceHub) -> None:
     """A refused mute must not be reported as applied — the prompts are still coming."""
-    from asyncvarlink import GenericVarlinkErrorReply
+    c = ClearanceClient(socket_path=container_hub._clearance_socket)
 
-    c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(
-        SetMute=AsyncMock(
-            side_effect=GenericVarlinkErrorReply(
-                UnknownContainer.name, {"container": OTHER_SHORT_ID, "expected": CONTAINER_SHORT_ID}
-            )
-        )
-    )
-
-    assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    assert await c.set_mute(OTHER_SHORT_ID, True) is None
 
 
 @pytest.mark.asyncio
-async def test_set_mute_on_a_dropped_connection_is_unknown(tmp_path: Path) -> None:
-    """A hub that went away mid-call leaves the state unknown, not unchanged."""
-    c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(SetMute=AsyncMock(side_effect=ConnectionResetError()))
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(b"", id="dropped"),
+        pytest.param(
+            b'{"error":"org.varlink.service.MethodNotFound","parameters":{"method":"Mutes"}}\0',
+            id="predates",
+        ),
+    ],
+)
+async def test_mute_without_an_answer_is_unknown(tmp_path: Path, reply: bytes) -> None:
+    """A hub that went away mid-call, or that has no such method, is never "not muted"."""
 
-    assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\0")
+        writer.write(reply)
+        writer.close()
+
+    c = ClearanceClient(socket_path=tmp_path / "hub.sock")
+    async with await asyncio.start_unix_server(answer, str(tmp_path / "hub.sock")):
+        assert await c.set_mute(CONTAINER_SHORT_ID, True) is None
+        assert await c.mutes() is None
 
 
 @pytest.mark.asyncio
-async def test_mutes_from_a_hub_that_predates_it_is_unknown(tmp_path: Path) -> None:
-    """An old supervisor answers MethodNotFound; that is "unknown", never "not muted"."""
-    from asyncvarlink import GenericVarlinkErrorReply
-    from asyncvarlink.serviceinterface import MethodNotFound
+async def test_stop_ends_a_mute_call(tmp_path: Path) -> None:
+    """The call that still waits is over, and a later one sends nothing."""
+    asked: list[bytes] = []
 
-    c = ClearanceClient(socket_path=tmp_path / "absent.sock")
-    c._rpc_proxy = SimpleNamespace(
-        Mutes=AsyncMock(
-            side_effect=GenericVarlinkErrorReply(MethodNotFound.name, {"method": "Mutes"})
-        )
-    )
+    async def silent(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        asked.append(await reader.readuntil(b"\0"))
+        await reader.read()
+        writer.close()
 
-    assert await c.mutes() is None
+    c = ClearanceClient(socket_path=tmp_path / "hub.sock")
+    async with (
+        asyncio.timeout(1),
+        await asyncio.start_unix_server(silent, str(tmp_path / "hub.sock")),
+    ):
+        muting = asyncio.create_task(c.set_mute(CONTAINER_SHORT_ID, True))
+        await eventually(lambda: asked)
+
+        await c.stop()
+
+        assert await muting is None
+        assert await c.mutes() is None
+    assert len(asked) == 1
 
 
 @pytest.mark.asyncio
@@ -615,25 +599,21 @@ async def test_launch_default_mutes_from_the_first_event(
     container_hub: ClearanceHub,
 ) -> None:
     """A hub seeded muted drops the first refusal, and says so when asked."""
-    received: list = []
-
-    async def on_event(event) -> None:  # noqa: ANN001
-        received.append(event)
-
+    received = _Received()
     c = ClearanceClient(socket_path=container_hub._clearance_socket)
-    await c.start(on_event)
+    await c.start(received.on_event, on_approvals=received.on_approvals)
     try:
-        await _eventually(lambda: bool(container_hub._subscribers))
-        _emit_reader_event(container_hub._reader_socket, _pending(f"{CONTAINER_SHORT_ID}:1"))
-        await asyncio.sleep(0.1)  # absence cannot be polled for: give a leak time to surface
-
-        assert _blocked_ids(received) == []
-        assert await container_mutes(container_hub._clearance_socket) == frozenset(
-            {CONTAINER_SHORT_ID}
+        await _connected(container_hub)
+        _emit_reader_event(
+            container_hub._reader_socket,
+            _pending(f"{CONTAINER_SHORT_ID}:1"),
+            {"type": "container_started", "container": CONTAINER_SHORT_ID},
         )
+        await received.event("container_started")
+        assert await c.mutes() == frozenset({CONTAINER_SHORT_ID})
+        assert not any(received.approvals)
     finally:
-        with contextlib.suppress(Exception):
-            await c.stop()
+        await c.stop()
 
 
 @pytest.mark.asyncio
@@ -669,32 +649,29 @@ async def test_host_side_events_reach_subscribers_under_the_short_id(
     container_hub: ClearanceHub,
 ) -> None:
     """A shield drop sent under the podman name arrives keyed like every reader event."""
-    received: list = []
-
-    async def on_event(event) -> None:  # noqa: ANN001
-        received.append(event)
-
+    received = _Received()
     c = ClearanceClient(socket_path=container_hub._clearance_socket)
-    await c.start(on_event)
+    await c.start(received.on_event)
     try:
-        await _eventually(lambda: bool(container_hub._subscribers))
+        await _connected(container_hub)
         _emit_reader_event(
-            container_hub._reader_socket, {"type": "shield_down", "container": CONTAINER_NAME}
+            container_hub._reader_socket,
+            {"type": "shield_down", "container": CONTAINER_NAME},
+            {"type": "shield_up", "container": CONTAINER_SHORT_ID},
         )
-        await _eventually(lambda: bool(received))
-        await asyncio.sleep(0.1)  # absence cannot be polled for: give a duplicate time to land
+        await received.event("shield_up")
 
-        assert [(e.type, e.container) for e in received] == [("shield_down", CONTAINER_SHORT_ID)]
+        assert [(e.type, e.container) for e in received.events] == [
+            ("shield_down", CONTAINER_SHORT_ID),
+            ("shield_up", CONTAINER_SHORT_ID),
+        ]
     finally:
-        with contextlib.suppress(Exception):
-            await c.stop()
+        await c.stop()
 
 
 @pytest.mark.asyncio
 async def test_event_subscriber_hands_mute_calls_to_its_client() -> None:
     """``EventSubscriber`` owns one hub connection, so both mute calls go straight through it."""
-    from terok_clearance import EventSubscriber
-
     client = SimpleNamespace(
         set_mute=AsyncMock(return_value=True),
         mutes=AsyncMock(return_value=frozenset({CONTAINER_SHORT_ID})),

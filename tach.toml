@@ -17,7 +17,7 @@ ignore_type_checking_imports = true
 # Orthogonal to the feature-grouped directories.  Each leaf module
 # pins a layer; tach rejects any cross-layer dep that climbs the stack.
 #
-# domain         — pure value types + invariants (zero internal deps)
+# domain         — value types + invariants, and the approval inbox
 # wire           — varlink schema + unix-socket helpers (→ domain)
 # infrastructure — hub, client, notification backends, runtime (→ wire, domain)
 # interface      — cli, package public surface (→ anything below)
@@ -50,6 +50,11 @@ depends_on = []
 # ── Domain layer ────────────────────────────────────────────────────
 
 [[modules]]
+path = "terok_clearance.domain.approvals"
+layer = "domain"
+depends_on = ["terok_clearance.domain.events"]
+
+[[modules]]
 path = "terok_clearance.domain.events"
 layer = "domain"
 depends_on = []
@@ -75,9 +80,9 @@ layer = "wire"
 depends_on = []
 
 [[modules]]
-path = "terok_clearance.wire.errors"
+path = "terok_clearance.wire.connections"
 layer = "wire"
-depends_on = ["terok_clearance.wire.interface"]
+depends_on = []
 
 # Defensive sanitiser for strings crossing the reader → hub socket.
 # Pure functions (stdlib only) — sits in the wire layer because the
@@ -97,6 +102,11 @@ depends_on = []
 [[modules]]
 path = "terok_clearance.notifications.protocol"
 layer = "domain"
+depends_on = []
+
+[[modules]]
+path = "terok_clearance.notifications.approvals"
+layer = "infrastructure"
 depends_on = []
 
 [[modules]]
@@ -162,14 +172,20 @@ depends_on = [
 [[modules]]
 path = "terok_clearance.client.client"
 layer = "infrastructure"
-depends_on = [
-]
+depends_on = ["terok_clearance.client.older_hub"]
+
+# The one place that knows how hubs before ``WatchApprovals`` talk.
+[[modules]]
+path = "terok_clearance.client.older_hub"
+layer = "infrastructure"
+depends_on = []
 
 [[modules]]
 path = "terok_clearance.client.subscriber"
 layer = "infrastructure"
 depends_on = [
     "terok_clearance.client.client",
+    "terok_clearance.notifications.approvals",
     # notifications.protocol is only referenced under TYPE_CHECKING —
     # tach.ignore_type_checking_imports skips it, so it's not in deps.
 ]

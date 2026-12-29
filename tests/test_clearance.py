@@ -24,9 +24,10 @@ def _make_notification(**overrides: object) -> Notification:
         "nid": 1,
         "summary": "Blocked: foo.com:443",
         "body": "Container: c1",
-        "actions": [],
+        "actions": [(action, action.capitalize()) for action in VERDICT_ACTIONS],
         "replaces_id": 0,
         "timeout_ms": 0,
+        "state": "pending",
     }
     return Notification(**(defaults | overrides))
 
@@ -40,13 +41,15 @@ class TestOnNotify:
         n = _make_notification(actions=[("allow", "Allow")])
         tc._on_notify(n)
         assert 1 in tc._pending
-        assert "BLOCKED" in capsys.readouterr().out
+        assert "[1] Blocked: foo.com:443" in capsys.readouterr().out
 
     def test_verdict_allowed(self, capsys) -> None:
         """An 'Allowed' replaces_id notification removes from pending."""
         tc = _TerminalClearance()
         tc._pending[1] = _make_notification()
-        n = _make_notification(summary="Allowed: foo.com", replaces_id=1, timeout_ms=5000)
+        n = _make_notification(
+            summary="Allowed: foo.com", replaces_id=1, timeout_ms=5000, state="allowed"
+        )
         tc._on_notify(n)
         assert 1 not in tc._pending
         out = capsys.readouterr().out
@@ -57,7 +60,7 @@ class TestOnNotify:
         """A 'Denied' replaces_id notification uses red color."""
         tc = _TerminalClearance()
         tc._pending[2] = _make_notification(nid=2)
-        n = _make_notification(nid=2, summary="Denied: foo.com", replaces_id=2)
+        n = _make_notification(nid=2, summary="Denied: foo.com", replaces_id=2, state="denied")
         tc._on_notify(n)
         assert 2 not in tc._pending
         out = capsys.readouterr().out
@@ -67,7 +70,7 @@ class TestOnNotify:
     def test_informational_notification(self, capsys) -> None:
         """A notification without actions or replaces_id is printed plainly."""
         tc = _TerminalClearance()
-        n = _make_notification(summary="Info", body="details")
+        n = _make_notification(summary="Info", body="details", state="", actions=[])
         tc._on_notify(n)
         assert 1 not in tc._pending
         out = capsys.readouterr().out
@@ -77,9 +80,42 @@ class TestOnNotify:
     def test_replaces_unknown_nid_treated_as_informational(self, capsys) -> None:
         """replaces_id pointing to an unknown nid falls through to plain print."""
         tc = _TerminalClearance()
-        n = _make_notification(replaces_id=99)
+        n = _make_notification(replaces_id=99, state="", actions=[])
         tc._on_notify(n)
         capsys.readouterr()  # just ensure no crash
+
+    @pytest.mark.parametrize("state", ["applying", "unknown"])
+    def test_undecided_request_stays_listed_without_a_verdict(self, capsys, state: str) -> None:
+        """Until its verdict is confirmed, a request is listed but cannot be answered again."""
+        tc = _TerminalClearance()
+        callback = tc._notifier._callbacks[1] = Mock()
+        tc._on_notify(_make_notification())
+        tc._on_notify(_make_notification(summary="On hold", replaces_id=1, state=state, actions=[]))
+        capsys.readouterr()
+        tc._handle_input("l")
+        assert "[1] On hold" in capsys.readouterr().out
+        tc._handle_input("a 1")
+        tc._handle_input("d 1")
+        callback.assert_not_called()
+        out = capsys.readouterr().out
+        assert "does not take 'allow' now" in out
+        assert "does not take 'deny' now" in out
+
+    async def test_withdrawn_request_is_forgotten(self, capsys) -> None:
+        """A request that the hub has taken back is no longer listed."""
+        tc = _TerminalClearance()
+        nid = await tc._notifier.notify("Blocked: foo.com", state="pending")
+        assert nid in tc._pending
+        await tc._notifier.close(nid)
+        capsys.readouterr()
+        tc._handle_input("l")
+        assert "no pending" in capsys.readouterr().out
+
+    def test_target_name_does_not_choose_the_color(self, capsys) -> None:
+        """A denial is red, also for a target with a name that reads like an approval."""
+        tc = _TerminalClearance()
+        tc._on_notify(_make_notification(summary="Denied: Allowed.example", state="denied"))
+        assert "\033[31m" in capsys.readouterr().out
 
 
 class TestHandleInput:
@@ -108,7 +144,7 @@ class TestHandleInput:
 
         Locks the terminal CLI to [`VERDICT_ACTIONS`][terok_clearance.domain.events.VERDICT_ACTIONS]
         so any future vocabulary drift (``accept`` / ``permit`` / ``yes``…)
-        surfaces here rather than at the hub's `InvalidAction` refusal.
+        surfaces here rather than as a refusal of the hub.
         """
         tc = _TerminalClearance()
         captured: list[str] = []

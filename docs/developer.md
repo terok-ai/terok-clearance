@@ -72,16 +72,59 @@ daemon. Generated reports go under `reports/`.
 ### Module structure
 
 ```text
-domain/             — ClearanceEvent, VerdictAction, Dossier (pure types)
-wire/               — varlink interface definitions, typed errors, socket helpers
+domain/             — ClearanceEvent, VerdictAction, Dossier (pure types) and the ApprovalInbox
+wire/               — varlink interface with its typed errors, client connections, socket helpers
 hub/                — ClearanceHub varlink server + event ingester
 verdict/            — VerdictServer / VerdictClient (applies verdicts via `terok-shield allow|deny`)
 client/             — ClearanceClient (varlink RPC), EventSubscriber, MultiSocketSubscriber
-notifications/      — Notifier protocol, D-Bus notifier, null fallback, create_notifier()
+notifications/      — Notifier protocol, ApprovalPresenter, D-Bus notifier, null fallback, create_notifier()
 runtime/            — shared serve() helpers for the standalone entry points
 cli/ + commands.py  — the `terok-clearance-hub` CLI registry
 __init__            — public API re-exports
 ```
+
+### Reusable approval inbox
+
+`ApprovalInbox` and `ApprovalPresenter` know nothing about shield.  An
+application that has to ask its operator something creates a pair of its own:
+
+```python
+async def apply(subject, action) -> DecisionOutcome: ...  # the effect of "allow" or "deny"
+
+
+inbox = ApprovalInbox(apply)
+presenter = ApprovalPresenter(
+    await create_notifier("my-app"),
+    describe=lambda subject: ApprovalPrompt(title=subject.name),
+    decide=lambda request, action: inbox.decide(request.revision, action),
+)
+inbox.offer("request-1", subject)
+async for snapshot in inbox.watch():
+    presenter.update(snapshot)
+```
+
+The inbox runs `apply` at most once for each request, so `apply` has to say
+what it knows:
+
+- It returns `DecisionOutcome(True)` when the effect is confirmed.
+- It raises `ApprovalRefused` when it changed nothing.  The request is then
+  pending again, under a new revision, and shows the reason.
+- Everything else leaves the request Unknown: any other exception, a
+  cancelled call, `DecisionOutcome(False, detail)`.  Nothing repeats the
+  effect.  The application ends such a request with `invalidate()` once it
+  knows better.
+
+A decision names the revision that the operator saw, and a revision takes one
+decision.  So a late or repeated click cannot answer what was asked after it.
+`repeat()` counts a request that its source has reported again; the operator
+sees how often.  `set_available(False, reason)` keeps the requests on the
+screen without buttons, for as long as the application cannot reach what it
+decides about.  An inbox belongs to one event loop and does not outlive the
+process.
+
+The hub keeps its questions in such an inbox and offers them to its UIs as
+`WatchApprovals` and `Decide`.  A container keeps the hub it was started with,
+so `client/older_hub.py` translates for hubs of release 0.8.4 and before.
 
 ### Dependency rules
 

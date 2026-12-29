@@ -3,19 +3,18 @@
 
 """The clearance hub — varlink server + reader ingester + verdict exec.
 
-Fans reader-emitted events (blocks, container lifecycle, shield state)
-out to every connected clearance client, and applies verdicts the
-clients send back by shelling out to ``terok-shield allow|deny``.  The
-only D-Bus in sight is what individual clients choose to use on their
-own (the desktop notifier reaches for ``org.freedesktop.Notifications``
+Puts each connection the shield refused to the operator, as an approval that
+every connected clearance client can show and answer, and applies the
+verdicts by shelling out to ``terok-shield allow|deny``.  Container
+lifecycle and shield state go out to the clients as events.  The only
+D-Bus in sight is what individual clients choose to use on their own
+(the desktop notifier reaches for ``org.freedesktop.Notifications``
 out-of-band); the hub itself speaks plain unix-socket varlink.
 
 Authorisation is structural: the socket is mode 0600 (same-UID only),
-and every ``Verdict`` call must cite a ``(container, request_id, dest)``
-triple the hub actually emitted via ``connection_blocked``.  The
-triple is recorded at emit time and dropped on verdict or lifecycle
-change; anything that doesn't match is a [`UnknownRequest`][terok_clearance.hub.server.UnknownRequest] or
-[`VerdictTupleMismatch`][terok_clearance.hub.server.VerdictTupleMismatch] refusal.
+and ``Decide`` names an approval that the hub holds, never a container or
+a destination.  An approval takes one verdict, before its deadline, and a
+change of the container or its shield withdraws it.
 """
 
 from __future__ import annotations
@@ -25,25 +24,30 @@ import contextlib
 import logging
 import re
 import time
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import AbstractContextManager
 from pathlib import Path
 
 from asyncvarlink import VarlinkInterfaceRegistry, VarlinkUnixServer, create_unix_server
 from asyncvarlink.serviceinterface import VarlinkServiceInterface
 
-from terok_clearance.domain.events import VERDICT_ACTIONS, ClearanceEvent, Dossier
+from terok_clearance.domain.approvals import (
+    ApprovalInbox,
+    ApprovalRefused,
+    ApprovalState,
+    DecisionOutcome,
+)
+from terok_clearance.domain.events import ClearanceEvent, Dossier, VerdictAction
 from terok_clearance.domain.verdict_ttl import DEFAULT_VERDICT_TTL, parse_verdict_ttl
 from terok_clearance.hub.ingester import EventIngester
 from terok_clearance.verdict.client import VerdictClient
-from terok_clearance.wire.errors import (
-    InvalidAction,
-    ShieldCliFailed,
+from terok_clearance.wire.interface import (
+    Clearance1Interface,
+    DecisionRefused,
+    DecisionReply,
+    ShieldApproval,
     UnknownContainer,
-    UnknownRequest,
-    VerdictTupleMismatch,
 )
-from terok_clearance.wire.interface import Clearance1Interface
 from terok_clearance.wire.sanitize import sanitize, sanitize_mapping
 from terok_clearance.wire.socket import default_clearance_socket_path
 
@@ -51,9 +55,7 @@ _log = logging.getLogger(__name__)
 
 #: Depth of per-subscriber event queues.  Slow subscribers don't block
 #: fan-out to other clients — the hub drops their oldest events once
-#: this limit is reached.  Desktop popups + TUI rows are an instant-ish
-#: render surface, so a modest depth is plenty; keeping the queue
-#: bounded also prevents a stuck client from pinning arbitrary memory.
+#: this limit is reached.  Approvals do not go through these queues.
 _SUBSCRIBER_QUEUE_DEPTH = 128
 
 #: Config-file key (under the ``clearance:`` section of
@@ -61,8 +63,21 @@ _SUBSCRIBER_QUEUE_DEPTH = 128
 #: Human-readable duration (``24h``, ``30m``, ``7d``) or ``never``.
 VERDICT_TTL_CONFIG_KEY = "verdict_ttl"
 
-#: How often the background cleanup task scans for stale entries.
-_VERDICT_CLEANUP_INTERVAL = 300.0  # 5 minutes
+#: How often the hub drops the approvals whose deadline has passed.
+_EXPIRY_INTERVAL_S = 10.0
+
+#: How many approvals the hub holds.  Every change sends all of them to every client.
+_MAX_APPROVALS = 256
+
+#: Whose place a new question takes when the inbox is full, the oldest of a kind
+#: first.  A confirmed verdict needs no more attention, and a question comes back
+#: with its next block.  Nothing else tells of an open outcome.
+_LEAST_NEEDED = (
+    ApprovalState.APPLIED,
+    ApprovalState.PENDING,
+    ApprovalState.UNKNOWN,
+    ApprovalState.APPLYING,
+)
 
 #: The only key a per-container hub accepts for its container: the 12-char
 #: short id the shield reader stamps on every event.  The reader takes the
@@ -72,7 +87,7 @@ _VERDICT_CLEANUP_INTERVAL = 300.0  # 5 minutes
 #: do nothing.
 _SHORT_ID_RE = re.compile(r"[0-9a-fA-F]{12}")
 
-#: Length cap for the shield output carried as a failed verdict's ``reason``.
+#: Length cap for the shield output carried as the ``detail`` of an approval.
 #: It is the same 512 the verdict helper already caps that output at.
 #: Shield puts the next step at the end of its refusal line ("use a
 #: shield.override ..."), and the default wire cap of 256 would cut that
@@ -152,13 +167,13 @@ class ClearanceHub:
       puts a [`ClearanceEvent`][terok_clearance.ClearanceEvent] on each one every time the reader
       ingester delivers an event.  Slow clients see their oldest events
       dropped; fast clients aren't affected.
-    * ``_live_verdicts`` — the ``request_id → (container, dest)`` map
-      the ``Verdict`` method checks for the authz binding.
+    * ``_inbox`` — the [`ApprovalInbox`][terok_clearance.ApprovalInbox] with
+      one approval per blocked destination.  It is the only way to a verdict.
     * ``_muted`` — the containers whose prompts are dropped, seeded from
       the launch default and changed by ``SetMute``.
     * An [`EventIngester`][terok_clearance.hub.ingester.EventIngester] bound to the canonical reader socket.
 
-    Wherever the hub keys a container — bindings, mutes, the events it
+    Wherever the hub keys a container — approvals, mutes, the events it
     fans out — it uses the key the events carry: the 12-char short id the
     shield reader stamps on what it emits.  A hub built for one container
     makes that the only key it holds (see the *container* argument), so a
@@ -195,12 +210,11 @@ class ClearanceHub:
         so the hub socket is labelled ``terok_socket_t`` and confined
         containers can ``connectto`` it.
 
-        *verdict_ttl* — seconds after which a pending ``connection_blocked``
-        entry is expired from the authz-binding map.  ``None`` means no
-        expiry (backward-compatible).  When not passed explicitly, the
-        value is read from the ``clearance.verdict_ttl`` key in the
-        layered terok config (``~/.config/terok/config.yml``); absent
-        falls back to a 24-hour default so long-running containers
+        *verdict_ttl* — seconds after which an approval that nobody has
+        answered expires.  ``None`` means no expiry.  When not passed
+        explicitly, the value is read from the ``clearance.verdict_ttl``
+        key in the layered terok config (``~/.config/terok/config.yml``);
+        absent falls back to a 24-hour default so long-running containers
         don't accumulate unbounded state.  Pass ``verdict_ttl=None``
         explicitly to disable expiry regardless of the config file.
 
@@ -229,7 +243,7 @@ class ClearanceHub:
         *aliases* — other spellings of *container* that a ``SetMute``
         caller or the launch default may use: the full id, the podman name.
         They resolve to *container*; with *container* set, any other key is
-        refused with [`UnknownContainer`][terok_clearance.wire.errors.UnknownContainer].
+        refused with [`UnknownContainer`][terok_clearance.wire.interface.UnknownContainer].
         Meaningless without *container*, so passing them alone raises
         ``ValueError``.
 
@@ -264,13 +278,8 @@ class ClearanceHub:
         self._verdict_ttl: float | None = ttl
 
         self._subscribers: set[asyncio.Queue[ClearanceEvent]] = set()
-        # request_id → (container, dest) the hub emitted in the matching
-        # ConnectionBlocked; Verdict calls must cite a triple that matches.
-        self._live_verdicts: dict[str, tuple[str, str]] = {}
-        # request_id → monotonic timestamp when the entry was recorded;
-        # used by the background cleanup to expire stale entries.
-        self._live_verdicts_ts: dict[str, float] = {}
-        self._cleanup_task: asyncio.Task[None] | None = None
+        self._inbox = ApprovalInbox(self._apply_verdict, capacity=_MAX_APPROVALS)
+        self._expiry_task: asyncio.Task[None] | None = None
 
         for parameter, keys in (("aliases", aliases), ("muted", muted)):
             if isinstance(keys, str):
@@ -307,7 +316,7 @@ class ClearanceHub:
 
     @property
     def verdict_ttl(self) -> float | None:
-        """Pending-verdict TTL in seconds, or ``None`` when expiry is disabled."""
+        """Lifetime of an unanswered approval in seconds, or ``None`` when it has no end."""
         return self._verdict_ttl
 
     # ── lifecycle ──────────────────────────────────────────────────────
@@ -329,8 +338,9 @@ class ClearanceHub:
             registry = VarlinkInterfaceRegistry()
             registry.register_interface(
                 Clearance1Interface(
-                    event_stream_factory=self._subscribe,
-                    apply_verdict=self._apply_verdict,
+                    approvals=self._watch_approvals,
+                    decide=self._decide,
+                    events=self._subscribe,
                     set_mute=self._set_mute,
                     mutes=self._mutes,
                 )
@@ -361,11 +371,7 @@ class ClearanceHub:
                 await self._ingester.stop()
             self._ingester = None
             raise
-        # Start the background cleanup task for stale verdict entries.
-        # Only runs when a TTL is configured; otherwise entries live until
-        # a verdict or lifecycle event removes them (backward-compatible).
-        if self._verdict_ttl is not None:
-            self._cleanup_task = asyncio.create_task(self._cleanup_loop())
+        self._expiry_task = asyncio.create_task(self._expire_approvals())
         _log.info(
             "clearance hub online at %s (verdict_ttl=%s)",
             self._clearance_socket,
@@ -373,7 +379,11 @@ class ClearanceHub:
         )
 
     async def stop(self) -> None:
-        """Close the varlink server + ingester; drain subscriber queues."""
+        """Close the varlink server + ingester; drain subscriber queues.
+
+        The socket file goes too: it tells a UI that this hub, and with it
+        the container, can still be asked.
+        """
         if self._varlink_server is not None:
             # ``close()`` on its own only stops accepting new connections;
             # existing subscribers would sit forever in ``queue.get()`` and
@@ -391,33 +401,32 @@ class ClearanceHub:
             with contextlib.suppress(TimeoutError, Exception):
                 await asyncio.wait_for(self._varlink_server.wait_closed(), timeout=1.0)
             self._varlink_server = None
+            self._clearance_socket.unlink(missing_ok=True)
         if self._ingester is not None:
             with contextlib.suppress(Exception):
                 await self._ingester.stop()
             self._ingester = None
         with contextlib.suppress(Exception):
             await self._verdict_client.stop()
-        if self._cleanup_task is not None:
-            self._cleanup_task.cancel()
+        if self._expiry_task is not None:
+            self._expiry_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
-                await self._cleanup_task
-            self._cleanup_task = None
+                await self._expiry_task
+            self._expiry_task = None
         self._subscribers.clear()
-        self._live_verdicts.clear()
-        self._live_verdicts_ts.clear()
 
     # ── reader ingestion ───────────────────────────────────────────────
 
     async def _relay_reader_event(self, raw: dict) -> None:  # NOSONAR S7503
-        """Translate one ingester dict → a [`ClearanceEvent`][terok_clearance.ClearanceEvent] + fan it out.
+        """Translate one ingester dict → a [`ClearanceEvent`][terok_clearance.ClearanceEvent] + act on it.
 
-        Records the authz binding on ``connection_blocked`` events and
-        releases it on ``verdict_applied`` / lifecycle changes, so the
-        ``Verdict`` method can pass or refuse without re-consulting the
-        reader.  Malformed events are logged and dropped — one bad line
-        from a rogue reader mustn't kill the ingester.  A hub built for one
-        container stamps each event with that container's key first, so the
-        bindings, the mute set and every subscriber see a single identity.
+        A blocked connection becomes an approval; every other event goes
+        out to the subscribers.  A change that voids the container's
+        approvals withdraws them first.  Malformed events are logged and
+        dropped — one bad line from a rogue reader mustn't kill the
+        ingester.  A hub built for one container stamps each event with
+        that container's key first, so the approvals, the mute set and
+        every subscriber see a single identity.
         """
         raw_type = raw.get("type", "")
         # Only the ``pending → connection_blocked`` renaming differs;
@@ -434,78 +443,77 @@ class ClearanceHub:
         if self._container is not None and event.container != self._container:
             # A per-container ingester only ever hears about its own container,
             # whatever key the producer chose (host-side shield events use the
-            # podman name); one key is what lets mutes and purges match.
+            # podman name); one key is what lets mutes and withdrawals match.
             _log.debug("%s for %r stamped as %s", event.type, event.container, self._container)
             event.container = self._container
-        if event.type == "connection_blocked" and event.container in self._muted:
-            # The shield already refused this connection and the reader already
-            # recorded it; muting drops the question, nothing else.  Dropped
-            # before the verdict binding too — a request nobody is shown must
-            # not sit in the map waiting for an answer that cannot come.
-            _log.debug("muted: dropping prompt for %s → %s", event.container, event.dest)
+        if event.type == "connection_blocked":
+            self._ask(event)
             return
-        self._update_live_verdicts(event)
+        if event.type in {"shield_down", "shield_disengaged", "container_exited"}:
+            self._inbox.invalidate(
+                approval.request_id
+                for approval in self._inbox.snapshot().requests
+                if approval.subject.container == event.container
+            )
+        if event.type == "container_exited":
+            self._muted.discard(event.container)
         self._fan_out(event)
 
-    def _update_live_verdicts(self, event: ClearanceEvent) -> None:
-        """Maintain the authz-binding map in lockstep with the event stream.
+    def _ask(self, event: ClearanceEvent) -> None:
+        """Put one blocked connection to the operator, unless it is muted or already asked.
 
-        The bound ``dest`` is the "target" shield will actually operate
-        on — the domain when the reader resolved one via dnsmasq (shield
-        dispatches ``allow_domain`` on shape so future DNS rotations
-        track), else the raw IP.  Clients send the same value back as
-        ``Verdict.dest``; binding on anything else would force a
-        pointless translation pass on every verdict.
+        A verdict covers a destination on every port, so that is what one
+        question is about.  A block that comes while a verdict is being applied
+        belongs to the question it answers.  A block after the verdict asks
+        again: the destination is still closed.
         """
-        if event.type == "connection_blocked" and event.request_id:
-            self._live_verdicts[event.request_id] = (
-                event.container,
-                event.domain or event.dest,
-            )
-            self._live_verdicts_ts[event.request_id] = time.monotonic()
-        elif event.type in {"shield_down", "shield_disengaged", "container_exited"}:
-            stale = [
-                rid
-                for rid, (container, _) in self._live_verdicts.items()
-                if container == event.container
-            ]
-            for rid in stale:
-                self._live_verdicts.pop(rid, None)
-                self._live_verdicts_ts.pop(rid, None)
-            if event.type == "container_exited":
-                self._muted.discard(event.container)
+        if event.container in self._muted:
+            # The shield already refused this connection and the reader already
+            # recorded it; muting drops the question, nothing else.
+            _log.debug("muted: dropping prompt for %s → %s", event.container, event.dest)
+            return
+        if not event.target:
+            _log.warning("dropping a block without a destination: %s", event)
+            return
+        question = f"{event.container} {event.target}"
+        deadline = None if self._verdict_ttl is None else time.monotonic() + self._verdict_ttl
+        self._drop_expired()
+        known = self._inbox.get(question)
+        if known and known.state in {ApprovalState.PENDING, ApprovalState.APPLYING}:
+            self._inbox.repeat(question, event, deadline)
+            return
+        self._inbox.invalidate([question])
+        self._make_room()
+        self._inbox.offer(question, event, deadline)
+        _log.info(
+            "blocked: %s → %s, port %d [%s]",
+            event.container,
+            event.target,
+            event.port,
+            event.request_id,
+        )
 
-    def _cleanup_stale_verdicts(self) -> int:
-        """Expire pending-verdict entries older than the configured TTL.
+    def _make_room(self) -> None:
+        """Drop the approval that is needed least when the inbox is full."""
+        approvals = self._inbox.snapshot().requests
+        if len(approvals) >= _MAX_APPROVALS:
+            least = min(approvals, key=lambda approval: _LEAST_NEEDED.index(approval.state))
+            event = least.subject
+            _log.info("no more room: %s → %s", event.container, event.target)
+            self._inbox.invalidate([least.request_id])
 
-        Returns the number of entries removed.  No-op when expiry is
-        disabled (``verdict_ttl is None``).
-        """
-        if self._verdict_ttl is None:
-            return 0
-        now = time.monotonic()
-        stale = [rid for rid, ts in self._live_verdicts_ts.items() if now - ts > self._verdict_ttl]
-        for rid in stale:
-            self._live_verdicts.pop(rid, None)
-            self._live_verdicts_ts.pop(rid, None)
-        if stale:
-            _log.info(
-                "expired %d stale pending-verdict entries (ttl=%gs)",
-                len(stale),
-                self._verdict_ttl,
-            )
-        return len(stale)
+    def _drop_expired(self) -> None:
+        """Drop approvals past their deadline."""
+        for approval in self._inbox.expire():
+            if approval.state is ApprovalState.PENDING:
+                event = approval.subject
+                _log.info("no verdict in time: %s → %s", event.container, event.target)
 
-    async def _cleanup_loop(self) -> None:
-        """Periodically expire stale pending-verdict entries.
-
-        Runs until cancelled (hub shutdown).  The interval is deliberately
-        much shorter than any realistic TTL so entries expire close to
-        their deadline even if the hub is busy.
-        """
+    async def _expire_approvals(self) -> None:
+        """Drop approvals past their deadline until the hub stops."""
         while True:
-            await asyncio.sleep(_VERDICT_CLEANUP_INTERVAL)
-            self._cleanup_stale_verdicts()
+            await asyncio.sleep(_EXPIRY_INTERVAL_S)
+            self._drop_expired()
 
     def _fan_out(self, event: ClearanceEvent) -> None:
         """Push *event* to every subscriber queue, dropping oldest on overflow.
@@ -522,7 +530,54 @@ class ClearanceHub:
 
     # ── varlink method implementations ─────────────────────────────────
 
-    async def _subscribe(self) -> AsyncIterator[ClearanceEvent]:
+    async def _watch_approvals(self) -> AsyncGenerator[list[ShieldApproval]]:
+        """Yield every approval the hub holds, at once and after each change.
+
+        A client that has gone ends it the way it ends ``_subscribe``.
+        """
+        async with contextlib.aclosing(self._inbox.watch()) as snapshots:
+            async for snapshot in snapshots:
+                yield [
+                    ShieldApproval(
+                        event=approval.subject,
+                        revision=approval.revision,
+                        state=approval.state.value,
+                        action=approval.action,
+                        detail=approval.detail,
+                        reports=approval.reports,
+                    )
+                    for approval in snapshot.requests
+                ]
+
+    async def _decide(self, revision: str, action: str) -> DecisionReply:
+        """Hand a client's verdict to the inbox, which applies it at most once."""
+        try:
+            outcome = await self._inbox.decide(revision, action)
+        except ApprovalRefused as exc:
+            raise DecisionRefused(reason=str(exc)) from exc
+        return DecisionReply(ok=outcome.ok, detail=outcome.detail)
+
+    async def _apply_verdict(self, event: ClearanceEvent, action: VerdictAction) -> DecisionOutcome:
+        """Have the verdict helper run shield, and log what became of it.
+
+        What shield says about a verdict that did not go through goes out to
+        every client, so it gets the treatment of everything else on the wire.
+        """
+        verdict = f"verdict: {action} {event.container} → {event.target}"
+        try:
+            outcome = await self._verdict_client.apply(event.container, event.target, action)
+        except ApprovalRefused as exc:
+            reason = sanitize(str(exc), max_len=_VERDICT_REASON_MAX_LEN)
+            _log.warning("%s, refused: %s", verdict, reason)
+            raise ApprovalRefused(reason) from exc
+        if not outcome.ok:
+            detail = sanitize(outcome.detail, max_len=_VERDICT_REASON_MAX_LEN)
+            _log.warning("%s, not confirmed: %s", verdict, detail)
+            return DecisionOutcome(False, detail)
+        _log.info("%s, applied", verdict)
+        return DecisionOutcome(True)
+
+    async def _subscribe(self) -> AsyncGenerator[ClearanceEvent]:
         """Create a per-connection queue and yield events until the client goes.
 
         The generator is never expected to terminate on its own — ending
@@ -554,74 +609,6 @@ class ClearanceHub:
         finally:
             self._subscribers.discard(queue)
 
-    async def _apply_verdict(self, container: str, request_id: str, dest: str, action: str) -> bool:
-        """Validate the triple, shell out to ``terok-shield``, emit VerdictApplied.
-
-        Raises [`InvalidAction`][terok_clearance.hub.server.InvalidAction] / [`UnknownRequest`][terok_clearance.hub.server.UnknownRequest] /
-        [`VerdictTupleMismatch`][terok_clearance.hub.server.VerdictTupleMismatch] / [`ShieldCliFailed`][terok_clearance.hub.server.ShieldCliFailed] on the
-        four refusal paths; returns ``True`` only when the shield
-        invocation itself succeeded.  The ``verdict_applied`` event
-        emitted on the shared fan-out carries the same ``ok`` value so
-        every subscriber (including the one that called us) sees the
-        same outcome.
-
-        On failure the event also carries shield's stderr, sanitised, as
-        ``reason``.  The ``ShieldCliFailed`` raised here reaches only the
-        caller, and the popups are drawn from the event, not from the
-        caller's reply.  Without ``reason`` on the event, an operator
-        whose Allow was refused by the security tier would see "Allow
-        failed" with no explanation.  Shield's own refusal line says the
-        way through is an override, and ``reason`` is how that line
-        reaches the popup.
-        """
-        if action not in VERDICT_ACTIONS:
-            raise InvalidAction(action=action)
-        live = self._live_verdicts.pop(request_id, None)
-        ts = self._live_verdicts_ts.pop(request_id, None)
-        if live is None:
-            raise UnknownRequest(request_id=request_id)
-        expected_container, expected_dest = live
-        if expected_container != container or expected_dest != dest:
-            # Put it back — a later legitimate verdict on the same request
-            # should still be accepted, so this call's mismatch mustn't
-            # consume the entry.
-            self._live_verdicts[request_id] = live
-            if ts is not None:
-                self._live_verdicts_ts[request_id] = ts
-            raise VerdictTupleMismatch(
-                expected_container=expected_container,
-                expected_dest=expected_dest,
-                got_container=container,
-                got_dest=dest,
-            )
-
-        ok, stderr_snippet = await self._verdict_client.apply(container, dest, action)
-        if not ok:
-            # Restore the authz binding so a retry can reach shield — a
-            # spawn / timeout / non-zero exit is transient and the next
-            # ``Verdict`` on the same ``request_id`` should still land on
-            # the same ``(container, dest)`` pair.
-            self._live_verdicts[request_id] = live
-            if ts is not None:
-                self._live_verdicts_ts[request_id] = ts
-        # Republish the outcome on the event stream so every subscriber
-        # (not just this caller) can flip its notification state — and,
-        # on failure, say why.  Everything on the event stream passes through
-        # the wire sanitiser, and shield's stderr gets the same treatment.
-        self._fan_out(
-            ClearanceEvent(
-                type="verdict_applied",
-                container=container,
-                request_id=request_id,
-                action=action,
-                ok=ok,
-                reason="" if ok else sanitize(stderr_snippet, max_len=_VERDICT_REASON_MAX_LEN),
-            )
-        )
-        if not ok:
-            raise ShieldCliFailed(action=action, stderr=stderr_snippet)
-        return True
-
     # ── mute state ─────────────────────────────────────────────────────
 
     def _mute_key(self, container: str) -> str:
@@ -629,7 +616,7 @@ class ClearanceHub:
 
         A multi-container hub takes the key as given.  A hub built for one
         container maps its aliases onto the short id its events carry and
-        raises [`UnknownContainer`][terok_clearance.wire.errors.UnknownContainer]
+        raises [`UnknownContainer`][terok_clearance.wire.interface.UnknownContainer]
         for anything else — a mute filed under a key no event carries would
         report success while every prompt kept coming.
         """
@@ -665,7 +652,7 @@ class ClearanceHub:
         enabled, prompt or no prompt.  With audit off, a muted refusal
         leaves no record at all.
 
-        Raises [`UnknownContainer`][terok_clearance.wire.errors.UnknownContainer]
+        Raises [`UnknownContainer`][terok_clearance.wire.interface.UnknownContainer]
         when this hub serves one container and *container* is not one of its
         keys, so a caller holding the wrong identifier finds out.
         """

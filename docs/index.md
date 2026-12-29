@@ -34,12 +34,15 @@ sequenceDiagram
     C->>S: outbound packet to api.example.com
     S-->>C: REJECT (default-deny)
     S->>Sup: blocked-connection event<br/>(NFLOG → hub)
-    Sup->>Sub: ClearanceEvent: connection_blocked
-    Sub->>U: desktop notification<br/>"Allow api.example.com?"
+    Sup->>Sub: approval for api.example.com: pending
+    Sub->>U: desktop notification<br/>"Blocked: api.example.com"
     U->>Sub: clicks "Allow"
-    Sub->>Sup: Verdict(dest, allow)
+    Sub->>Sup: Decide(approval, allow)
     Sup->>S: verdict helper execs<br/>terok-shield allow api.example.com
     S-->>S: nft add element …
+    S-->>Sup: exit status 0
+    Sup->>Sub: approval for api.example.com: applied
+    Sub->>U: "Allowed: api.example.com"
     S-->>C: subsequent packets pass
 ```
 
@@ -48,7 +51,7 @@ container's hub and verdict helper, so a container's lifecycle,
 sockets, and privileged exec surface stay isolated from every other
 container.  Within a supervisor the **hub** is the event bus and the
 only stateful component; its socket is bound same-UID-only (mode
-0600) and every verdict must cite a triple the hub itself emitted.  The
+0600) and a verdict can only answer a question the hub itself asked.  The
 **verdict helper** is the only piece that execs into the container's
 shield, so it is held to one stateless method and isolated from the
 receive path.  On the operator side, a single **notifier** is a thin
@@ -120,18 +123,29 @@ an allowlist, leave audit on.  terok-shield's harvest reports a task
 with audit disabled as such, not as "nothing harvested", so the gap is
 visible.
 
-## When a verdict fails
+## What becomes of a verdict
 
-When `terok-shield` refuses a verdict, the hub fans the outcome out to
-every subscriber as a `verdict_applied` event with `ok` false.  The event
-also carries shield's stderr, sanitised, in its `reason` field, and the
-popup comes from this event.  The `Verdict` caller's error reply goes to
-that caller only.  The red "Allow failed" or "Deny failed" popup therefore
-shows shield's message under the task line, in the desktop notifier, the
-terminal UI and any `EventSubscriber`-based screen alike.  This matters
-most when the security tier refuses an Allow, for example for a
-vault-relayed provider host.  Shield's message then says the only way
-through is a `shield.override` with a reason and an expiry.
+One popup follows each blocked destination, in the desktop notifier, the
+terminal UI and any `EventSubscriber`-based screen alike:
+
+| Title | Meaning |
+|-------|---------|
+| **Blocked** | The shield refused a connection.  Allow and Deny answer for the whole destination, not only for the port that was tried. |
+| **Allowing**, **Denying** | The verdict is on its way.  The first one counts, whichever screen it came from. |
+| **Allowed**, **Denied** | Shield confirmed that the running ruleset holds the verdict. |
+| **Blocked**, with a reason | Shield refused the verdict and changed nothing, so the question is open again. |
+| **Allow not confirmed**, **Deny not confirmed** | Shield failed on the way, or its answer was lost.  The verdict may have taken effect, and nothing sends it a second time. |
+
+The reason is shield's own message.  It matters most when the security tier
+refuses an Allow, for example for a vault-relayed provider host: shield then
+says that the only way through is a `shield.override` with a reason and an
+expiry.
+
+When a destination is blocked again after a verdict, the hub asks again.  Until
+then a verdict without a confirmation stays on the screen.  The questions live
+in the hub's memory.  One that nobody answers expires `clearance.verdict_ttl`
+(24 hours by default) after its last block, and `shield down` or the end of the
+container withdraws them all.
 
 ## Quick start
 
@@ -183,6 +197,8 @@ terok-clearance-hub clearance               # interactive terminal UI
 
 | Symbol | Description |
 |--------|-------------|
+| `ApprovalInbox` | Requests that wait for a decision, for any application; each effect runs at most once |
+| `ApprovalPresenter` | One notification with Allow / Deny for each request of an inbox or a hub |
 | `create_notifier()` | Async factory — returns `DbusNotifier` or `NullNotifier` |
 | `DbusNotifier` | Real D-Bus client via `dbus-fast` |
 | `NullNotifier` | No-op fallback (all methods return immediately) |
@@ -194,5 +210,6 @@ terok-clearance-hub clearance               # interactive terminal UI
 
 ## Next steps
 
+- [Reusable approval inbox](developer.md#reusable-approval-inbox) — approvals in another application
 - [Contributing](developer.md) — development setup and conventions
 - [API Reference](reference/) — full module documentation

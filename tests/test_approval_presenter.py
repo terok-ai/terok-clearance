@@ -1,0 +1,561 @@
+# SPDX-FileCopyrightText: 2026 Jiri Vyskocil
+# SPDX-License-Identifier: Apache-2.0
+
+"""Tests for [`ApprovalPresenter`][terok_clearance.ApprovalPresenter].
+
+The presenter gets snapshots from the test, which plays the source, and
+shows them on a `Screen`, which plays the desktop.
+"""
+
+import asyncio
+import itertools
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field, replace
+from typing import Any
+
+import pytest
+
+from terok_clearance.domain.approvals import (
+    ApprovalRefused,
+    ApprovalRequest,
+    ApprovalSnapshot,
+    ApprovalState,
+    DecisionOutcome,
+)
+from terok_clearance.notifications.approvals import ApprovalPresenter, ApprovalPrompt
+
+from .conftest import eventually, settled
+
+PENDING = ApprovalRequest("request-1", "First", "revision-1")
+PENDING_AGAIN = replace(PENDING, revision="revision-9")
+OTHER = ApprovalRequest("request-2", "Second", "revision-2")
+CONFIRMED = DecisionOutcome(True)
+BUTTONS = (("allow", "Allow"), ("deny", "Deny"))
+
+
+def _decided(state: ApprovalState, action: str = "allow", **fields: Any) -> ApprovalRequest[str]:
+    """The first request, as its source reports it after a decision."""
+    return replace(PENDING, state=state, action=action, **fields)
+
+
+class Screen:
+    """A desktop: it shows notifications, and its buttons can be clicked at any later time."""
+
+    def __init__(self) -> None:
+        self.shown: dict[int, dict[str, Any]] = {}
+        self.clicks: dict[int, Callable[[str], None]] = {}
+        self.responds = asyncio.Event()
+        self.responds.set()
+        self.fails_for = ""
+        self._ids = itertools.count(1)
+
+    async def notify(
+        self, summary: str, body: str = "", *, replaces_id: int = 0, **fields: Any
+    ) -> int:
+        await self._answer(summary)
+        nid = replaces_id if replaces_id in self.shown else next(self._ids)
+        self.shown[nid] = {"summary": summary, "body": body, **fields}
+        return nid
+
+    async def on_action(self, notification_id: int, callback: Callable[[str], None]) -> None:
+        self.clicks[notification_id] = callback
+
+    async def close(self, notification_id: int) -> None:
+        await self._answer(self.shown[notification_id]["summary"])
+        del self.shown[notification_id]
+
+    async def disconnect(self) -> None:
+        raise AssertionError("the notifier belongs to the caller")
+
+    async def _answer(self, summary: str) -> None:
+        await self.responds.wait()
+        if self.fails_for and self.fails_for in summary:
+            raise RuntimeError("the desktop refuses")
+
+    @property
+    def only(self) -> dict[str, Any]:
+        """The one notification on the screen."""
+        (notification,) = self.shown.values()
+        return notification
+
+    def click(self, action: str) -> None:
+        """Press a button of the newest notification that had any."""
+        self.clicks[max(self.clicks)](action)
+
+
+@dataclass
+class Decisions:
+    """The other end of a decision: it records each one, and answers when it is told to."""
+
+    outcome: DecisionOutcome | Exception = CONFIRMED
+    received: list[tuple[ApprovalRequest[str], str]] = field(default_factory=list)
+    answers: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: bool = False
+
+    def __post_init__(self) -> None:
+        self.answers.set()
+
+    async def __call__(self, request: ApprovalRequest[str], action: str) -> DecisionOutcome:
+        self.received.append((request, action))
+        try:
+            await self.answers.wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return self.outcome
+
+
+@dataclass
+class Bench:
+    """A presenter between a screen and a decision."""
+
+    screen: Screen
+    decisions: Decisions
+    presenter: ApprovalPresenter[str]
+
+    def offer(self, *requests: ApprovalRequest[str], **source: Any) -> None:
+        """Have the source list exactly *requests*."""
+        self.presenter.update(ApprovalSnapshot(requests, **source))
+
+    async def show(self, *requests: ApprovalRequest[str], **source: Any) -> None:
+        """Offer *requests*, and wait until the screen follows."""
+        self.offer(*requests, **source)
+        await settled()
+
+
+def _presenter(screen: Any, decisions: Decisions, **options: Any) -> ApprovalPresenter[str]:
+    """A presenter that uses the subject of an approval as its title."""
+    options = {"describe": lambda subject: ApprovalPrompt(subject, "Details")} | options
+    return ApprovalPresenter(screen, decide=decisions, **options)
+
+
+@pytest.fixture
+async def bench() -> AsyncIterator[Bench]:
+    """A presenter that is closed after the test, whatever hangs."""
+    screen, decisions = Screen(), Decisions()
+    bench = Bench(screen, decisions, _presenter(screen, decisions))
+    yield bench
+    screen.responds.set()
+    await bench.presenter.close()
+
+
+# ── what a notification says ──────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("request_", "summary", "state"),
+    [
+        (PENDING, "Pending: First", "pending"),
+        (_decided(ApprovalState.APPLYING, "allow"), "Allowing: First", "applying"),
+        (_decided(ApprovalState.APPLYING, "deny"), "Denying: First", "applying"),
+        (_decided(ApprovalState.UNKNOWN, "allow"), "Allow not confirmed: First", "unknown"),
+        (_decided(ApprovalState.UNKNOWN, "deny"), "Deny not confirmed: First", "unknown"),
+        (_decided(ApprovalState.APPLIED, "allow"), "Allowed: First", "allowed"),
+        (_decided(ApprovalState.APPLIED, "deny"), "Denied: First", "denied"),
+    ],
+    ids=lambda value: value if isinstance(value, str) else "",
+)
+async def test_each_state_has_its_notification(
+    bench: Bench, request_: ApprovalRequest[str], summary: str, state: str
+) -> None:
+    """Only a question has buttons, and only a confirmation goes away by itself."""
+    await bench.show(PENDING)
+    await bench.show(request_)
+    shown = bench.screen.only
+    confirmation = state in {"allowed", "denied"}
+    assert (shown["summary"], shown["state"]) == (summary, state)
+    assert shown["actions"] == (BUTTONS if state == "pending" else ())
+    assert shown["timeout_ms"] == (-1 if confirmation else 0)
+    assert {name: hint.value for name, hint in shown["hints"].items()} == (
+        {"urgency": 1, "transient": True} if confirmation else {"urgency": 2, "resident": True}
+    )
+    assert ("may or may not have taken effect" in shown["body"]) == (state == "unknown")
+
+
+async def test_the_application_words_the_question(bench: Bench) -> None:
+    """The heading, the body and the identity of the prompt reach the notifier."""
+    identity = {
+        "container_id": "id",
+        "container_name": "name",
+        "project": "project",
+        "task_id": "task",
+        "task_name": "build",
+    }
+    prompt = ApprovalPrompt("Title", "Details", heading="Blocked", **identity)
+    bench.presenter = _presenter(bench.screen, bench.decisions, describe=lambda _: prompt)
+    await bench.show(PENDING)
+    assert bench.screen.only.items() >= identity.items()
+    assert (bench.screen.only["summary"], bench.screen.only["body"]) == (
+        "Blocked: Title",
+        "Details",
+    )
+
+
+async def test_the_application_chooses_the_answers(bench: Bench) -> None:
+    """A question that can only be denied has one button, and takes no other answer."""
+    prompt = ApprovalPrompt("Title", actions=("deny",))
+    bench.presenter = _presenter(bench.screen, bench.decisions, describe=lambda _: prompt)
+    await bench.show(PENDING)
+    assert bench.screen.only["actions"] == (("deny", "Deny"),)
+    bench.screen.click("allow")
+    bench.screen.click("deny")
+    await settled()
+    assert bench.decisions.received == [(PENDING, "deny")]
+
+
+async def test_a_repeat_brings_a_dismissed_question_back(bench: Bench) -> None:
+    """What the operator dismissed stays away until the source reports it again."""
+    await bench.show(PENDING)
+    bench.screen.shown.clear()
+    await bench.show(PENDING)
+    assert not bench.screen.shown
+    await bench.show(replace(PENDING, reports=3))
+    assert bench.screen.only["body"] == "Details\nReported 3 times."
+    bench.screen.click("allow")
+    await settled()
+    assert bench.screen.only["summary"] == "Allowed: First"
+
+
+async def test_confirmations_can_be_switched_off(bench: Bench) -> None:
+    """Without confirmations a settled question just goes; a doubtful one still shows."""
+    bench.presenter = _presenter(bench.screen, bench.decisions, notify_applied=False)
+    await bench.show(PENDING, OTHER)
+    await bench.show(
+        _decided(ApprovalState.APPLIED), replace(OTHER, state=ApprovalState.UNKNOWN, action="deny")
+    )
+    assert bench.screen.only["summary"] == "Deny not confirmed: Second"
+
+
+# ── what the source says ──────────────────────────────────────────────
+
+
+async def test_a_decision_made_elsewhere_is_mirrored(bench: Bench) -> None:
+    """One notification follows the source to the end, and goes with the approval."""
+    await bench.show(PENDING)
+    (nid,) = bench.screen.shown
+    for state, summary in (
+        (ApprovalState.APPLYING, "Denying: First"),
+        (ApprovalState.APPLIED, "Denied: First"),
+    ):
+        await bench.show(_decided(state, "deny"))
+        assert {key: shown["summary"] for key, shown in bench.screen.shown.items()} == {
+            nid: summary
+        }
+    await bench.show()
+    assert not bench.screen.shown
+    assert not bench.decisions.received
+
+
+@pytest.mark.parametrize(
+    "request_", [PENDING, _decided(ApprovalState.APPLYING), _decided(ApprovalState.UNKNOWN)]
+)
+async def test_an_approval_that_is_no_longer_listed_goes(
+    bench: Bench, request_: ApprovalRequest[str]
+) -> None:
+    """The source decides how long its approvals are shown."""
+    await bench.show(request_, OTHER)
+    await bench.show(OTHER)
+    assert bench.screen.only["summary"] == "Pending: Second"
+
+
+async def test_old_confirmations_are_not_shown(bench: Bench) -> None:
+    """An approval that was settled before the presenter first saw it is no news."""
+    await bench.show(_decided(ApprovalState.APPLIED), OTHER)
+    assert bench.screen.only["summary"] == "Pending: Second"
+
+
+@pytest.mark.parametrize(
+    "before", [PENDING, _decided(ApprovalState.APPLIED), _decided(ApprovalState.UNKNOWN)]
+)
+async def test_a_question_asked_again_takes_the_place_of_the_first(
+    bench: Bench, before: ApprovalRequest[str]
+) -> None:
+    """It reads the same and stays where it was, and its buttons answer the new question."""
+    await bench.show(PENDING)
+    (nid,) = bench.screen.shown
+    await bench.show(before)
+    await bench.show(PENDING_AGAIN)
+    assert bench.screen.shown.keys() == {nid}
+    assert bench.screen.only["summary"] == "Pending: First"
+    bench.screen.click("allow")
+    await settled()
+    assert bench.decisions.received == [(PENDING_AGAIN, "allow")]
+
+
+async def test_a_question_that_comes_back_gets_a_new_notification(bench: Bench) -> None:
+    """The one that was taken off the screen is over."""
+    await bench.show(PENDING)
+    await bench.show()
+    await bench.show(PENDING_AGAIN)
+    assert bench.screen.shown.keys() == {2}
+
+
+async def test_an_unavailable_source_takes_no_decision(bench: Bench) -> None:
+    """The question stays with the reason, and its buttons come back with the source."""
+    await bench.show(PENDING)
+    await bench.show(PENDING, available=False, reason="No connection")
+    assert bench.screen.only["body"] == "Details\nNo connection"
+    assert not bench.screen.only["actions"]
+    await bench.show(PENDING)
+    assert bench.screen.only["actions"] == BUTTONS
+    assert bench.screen.only["body"] == "Details"
+
+
+# ── decisions made here ───────────────────────────────────────────────
+
+
+async def test_a_refusal_leaves_the_question_open(bench: Bench) -> None:
+    """The operator reads why nothing happened, and can decide again."""
+    bench.decisions.outcome = ApprovalRefused("Not this one")
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await settled()
+    assert bench.screen.only["state"] == "pending"
+    assert bench.screen.only["actions"] == BUTTONS
+    assert "Not this one" in bench.screen.only["body"]
+    bench.decisions.outcome = CONFIRMED
+    bench.screen.click("deny")
+    await settled()
+    assert bench.screen.only["summary"] == "Denied: First"
+    assert [action for _, action in bench.decisions.received] == ["allow", "deny"]
+
+
+@pytest.mark.parametrize("failure", [DecisionOutcome(False, "Reply lost"), OSError("Reply lost")])
+@pytest.mark.parametrize("listed", [(PENDING,), ()], ids=["still pending", "no longer listed"])
+async def test_a_doubtful_decision_stays_on_the_screen(
+    bench: Bench,
+    failure: DecisionOutcome | Exception,
+    listed: tuple[ApprovalRequest[str], ...],
+) -> None:
+    """Without a confirmation the operator is warned, and cannot decide a second time."""
+    bench.decisions.outcome = failure
+    await bench.show(PENDING)
+    bench.screen.click("deny")
+    await settled()
+    await bench.show(*listed)
+    assert bench.screen.only["summary"] == "Deny not confirmed: First"
+    assert "Reply lost" in bench.screen.only["body"]
+    assert not bench.screen.only["actions"]
+    bench.screen.click("deny")
+    await settled()
+    assert bench.decisions.received == [(PENDING, "deny")]
+
+
+@pytest.mark.parametrize(
+    "again",
+    [replace(PENDING, revision="revision-9", detail="private"), replace(PENDING, reports=2)],
+    ids=["refused in the meantime", "reported again"],
+)
+@pytest.mark.parametrize("answer", [DecisionOutcome(False, "Reply lost"), CONFIRMED])
+async def test_a_source_that_asks_again_is_heard(
+    bench: Bench, answer: DecisionOutcome, again: ApprovalRequest[str]
+) -> None:
+    """What came back for the decision is old by then, and the operator can answer anew."""
+    bench.decisions.outcome = answer
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await settled()
+    await bench.show(again)
+    assert bench.screen.only["summary"] == "Pending: First"
+    assert again.detail in bench.screen.only["body"]
+    bench.screen.click("deny")
+    await settled()
+    assert bench.decisions.received == [(PENDING, "allow"), (again, "deny")]
+
+
+async def test_a_report_during_the_decision_belongs_to_it(bench: Bench) -> None:
+    """The source counted it before it knew of the decision, so it asks nothing new."""
+    bench.decisions.outcome = DecisionOutcome(False, "Reply lost")
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    bench.offer(replace(PENDING, reports=2))
+    await eventually(lambda: bench.screen.only["summary"] == "Allowing: First")
+    bench.decisions.answers.set()
+    await settled()
+    await bench.show(replace(PENDING, reports=2), available=False, reason="No connection")
+    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+
+
+async def test_a_late_answer_does_not_touch_a_newer_question(bench: Bench) -> None:
+    """The source had dropped what was decided, and asks again before the answer comes."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    bench.offer(PENDING_AGAIN)
+    await eventually(lambda: bench.screen.only["summary"] == "Pending: First")
+    bench.decisions.answers.set()
+    await settled()
+    assert bench.screen.only["summary"] == "Pending: First"
+
+
+@pytest.mark.parametrize(
+    ("listed", "end"),
+    [((PENDING,), ["Allowed: First"]), ((), [])],
+    ids=["still pending", "no longer listed"],
+)
+async def test_a_decision_on_its_way_outlives_an_older_snapshot(
+    bench: Bench, listed: tuple[ApprovalRequest[str], ...], end: list[str]
+) -> None:
+    """A source that is behind neither brings the buttons back nor hides the decision."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    bench.offer(*listed, OTHER)
+    await eventually(lambda: len(bench.screen.shown) == 2)
+    first, _ = bench.screen.shown.values()
+    assert (first["summary"], first["actions"]) == ("Allowing: First", ())
+    bench.decisions.answers.set()
+    await settled()
+    assert [shown["summary"] for shown in bench.screen.shown.values()] == [*end, "Pending: Second"]
+
+
+@pytest.mark.parametrize("answer_first", [True, False])
+@pytest.mark.parametrize(
+    ("final", "summary"),
+    [
+        (_decided(ApprovalState.APPLIED), "Allowed: First"),
+        (_decided(ApprovalState.UNKNOWN, detail="nft is busy"), "Allow not confirmed: First"),
+    ],
+    ids=["applied", "unknown"],
+)
+async def test_the_source_has_the_final_word(
+    bench: Bench, final: ApprovalRequest[str], summary: str, answer_first: bool
+) -> None:
+    """Its outcome replaces a lost reply, whichever of the two comes first."""
+    bench.decisions.outcome = DecisionOutcome(False, "Reply lost")
+    bench.decisions.answers.clear()
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    if answer_first:
+        bench.decisions.answers.set()
+        await settled()
+        bench.offer(final)
+    else:
+        await eventually(lambda: bench.decisions.received)
+        bench.offer(final)
+        bench.decisions.answers.set()
+    await settled()
+    assert bench.screen.only["summary"] == summary
+    assert final.detail in bench.screen.only["body"]
+    assert "Reply lost" not in bench.screen.only["body"]
+
+
+# ── clicks that must not count ────────────────────────────────────────
+
+
+async def test_only_the_first_click_counts(bench: Bench) -> None:
+    """A double click sends one decision, for the approval as it was shown."""
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    bench.screen.click("deny")
+    await settled()
+    assert bench.decisions.received == [(PENDING, "allow")]
+
+
+@pytest.mark.parametrize(
+    ("action", "requests", "source"),
+    [
+        ("default", (PENDING,), {}),
+        ("allow", (), {}),
+        ("allow", (PENDING_AGAIN,), {}),
+        ("allow", (PENDING,), {"available": False, "reason": "No connection"}),
+        ("allow", (_decided(ApprovalState.APPLYING, "deny"),), {}),
+    ],
+    ids=["unknown action", "withdrawn", "offered anew", "source unavailable", "decided elsewhere"],
+)
+async def test_a_stale_click_sends_nothing(
+    bench: Bench, action: str, requests: tuple[ApprovalRequest[str], ...], source: dict[str, Any]
+) -> None:
+    """A button decides only the question it was shown for, while that one is open."""
+    await bench.show(PENDING)
+    bench.offer(*requests, **source)
+    bench.screen.click(action)
+    await settled()
+    assert not bench.decisions.received
+
+
+# ── a desktop that is slow or broken ──────────────────────────────────
+
+
+async def test_a_slow_desktop_holds_up_nothing_but_itself(bench: Bench) -> None:
+    """Decisions go out while a notification is stuck, and the newest state is shown last."""
+    await bench.show(PENDING)
+    bench.screen.responds.clear()
+    bench.offer(PENDING, OTHER)
+    bench.screen.click("allow")
+    await eventually(lambda: bench.decisions.received)
+    for reports in range(2, 5):
+        bench.offer(_decided(ApprovalState.APPLIED), replace(OTHER, reports=reports))
+    bench.screen.responds.set()
+    await settled()
+    first, second = bench.screen.shown.values()
+    assert first["summary"] == "Allowed: First"
+    assert "Reported 4 times" in second["body"]
+
+
+async def test_one_failing_notification_does_not_stop_the_others(bench: Bench) -> None:
+    """The desktop may refuse one approval, to show it or to take it back."""
+    bench.screen.fails_for = "First"
+    await bench.show(PENDING, OTHER)
+    assert bench.screen.only["summary"] == "Pending: Second"
+    bench.screen.fails_for = ""
+    await bench.show(replace(PENDING, reports=2), OTHER)
+    assert len(bench.screen.shown) == 2
+    bench.screen.fails_for = "First"
+    await bench.presenter.close()
+    assert bench.screen.only["summary"] == "Pending: First"
+
+
+async def test_what_the_desktop_failed_to_do_is_tried_again(bench: Bench) -> None:
+    """The screen catches up with the source once the desktop works again."""
+    bench.screen.fails_for = "First"
+    await bench.show(PENDING)
+    bench.screen.fails_for = ""
+    await bench.show(PENDING)
+    assert bench.screen.only["summary"] == "Pending: First"
+    bench.screen.fails_for = "First"
+    await bench.show()
+    bench.screen.fails_for = ""
+    await bench.show()
+    assert not bench.screen.shown
+
+
+# ── closing ───────────────────────────────────────────────────────────
+
+
+async def test_close_clears_the_screen_and_drops_decisions(bench: Bench) -> None:
+    """Nothing is left: no notification, no decision under way, no task, no live button."""
+    bench.decisions.answers.clear()
+    await bench.show(PENDING, OTHER)
+    bench.screen.clicks[1]("allow")
+    await eventually(lambda: bench.decisions.received)
+    await bench.presenter.close()
+    assert not bench.screen.shown
+    assert bench.decisions.cancelled
+    assert asyncio.all_tasks() == {asyncio.current_task()}
+    bench.screen.clicks[2]("allow")
+    await bench.show(PENDING)
+    assert not bench.screen.shown
+    assert len(bench.decisions.received) == 1
+
+
+async def test_a_click_right_before_close_sends_nothing(bench: Bench) -> None:
+    """A decision that has not left yet does not leave any more."""
+    await bench.show(PENDING)
+    bench.screen.click("allow")
+    await bench.presenter.close()
+    await settled()
+    assert not bench.decisions.received
+
+
+async def test_close_does_not_wait_for_a_desktop_that_hangs(bench: Bench) -> None:
+    """Closing gives up on the desktop after about a second."""
+    await bench.show(PENDING)
+    bench.screen.responds.clear()
+    async with asyncio.timeout(1.5):
+        await bench.presenter.close()
+    await settled()

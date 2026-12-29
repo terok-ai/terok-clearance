@@ -5,8 +5,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -65,3 +66,26 @@ def private_runtime_dir(tmp_path: Path) -> Iterator[Path]:
     priv.mkdir(mode=0o700)
     os.chmod(priv, 0o700)
     yield priv
+
+
+async def eventually(condition: Callable[[], object]) -> None:
+    """Let the other tasks run until *condition* holds."""
+    async with asyncio.timeout(2):
+        while not condition():
+            await asyncio.sleep(0)
+
+
+async def settled() -> None:
+    """Let the other tasks run until every one of them has ended."""
+    await eventually(lambda: asyncio.all_tasks() == {asyncio.current_task()})
+
+
+def open_sockets() -> set[str]:
+    """Return the sockets that this process holds now."""
+    links = set()
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            links.add(os.readlink(fd))
+        except FileNotFoundError:  # the listing's own descriptor is closed by now
+            continue
+    return {link for link in links if link.startswith("socket:")}

@@ -34,25 +34,27 @@ class _TerminalClearance:
     def __init__(self) -> None:
         """Initialise pending state."""
         self._pending: dict[int, Notification] = {}
-        self._notifier = CallbackNotifier(on_notify=self._on_notify)
+        self._notifier = CallbackNotifier(on_notify=self._on_notify, on_close=self._on_close)
         self._stop: asyncio.Event | None = None
 
     def _on_notify(self, notification: Notification) -> None:
         """Handle a notification from the EventSubscriber."""
-        if notification.replaces_id and notification.replaces_id in self._pending:
-            # Verdict applied — remove from pending
-            del self._pending[notification.replaces_id]
-            color = "\033[32m" if "Allowed" in notification.summary else "\033[31m"
-            print(f"{color}{notification.summary}  {notification.body}\033[0m")  # noqa: T201
-        elif notification.actions:
-            # New blocked connection
+        if notification.state in {"pending", "applying", "unknown"}:
             self._pending[notification.nid] = notification
+            color = "\033[31m" if notification.state == "unknown" else "\033[33m"
             print(  # noqa: T201
-                f"\033[33m[{notification.nid}] BLOCKED  "
-                f"{notification.summary}  {notification.body}\033[0m"
+                f"{color}[{notification.nid}] {notification.summary}  {notification.body}\033[0m"
             )
+        elif notification.state in {"allowed", "denied"}:
+            self._pending.pop(notification.nid, None)
+            color = "\033[32m" if notification.state == "allowed" else "\033[31m"
+            print(f"{color}{notification.summary}  {notification.body}\033[0m")  # noqa: T201
         else:
             print(f"{notification.summary}  {notification.body}")  # noqa: T201
+
+    def _on_close(self, notification_id: int) -> None:
+        """Forget a request that the subscriber has taken back."""
+        self._pending.pop(notification_id, None)
 
     def _show_pending(self) -> None:
         """Print the current pending requests."""
@@ -107,6 +109,9 @@ class _TerminalClearance:
             return
 
         action: VerdictAction = "allow" if cmd in ("a", "allow") else "deny"
+        if action not in dict(self._pending[nid].actions):
+            print(f"Request [{nid}] does not take {action!r} now")  # noqa: T201
+            return
         self._notifier.invoke_action(nid, action)
 
     async def run(self) -> None:

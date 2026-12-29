@@ -324,6 +324,22 @@ class TestDbusNotifierActions:
             notifier._handle_action(7, "allow")
             cb.assert_called_once_with("allow")
 
+    async def test_an_update_ends_the_old_action_once_it_is_shown(self, mock_bus: MagicMock):
+        """Until then, or when it fails, the old popup is on the screen with its buttons."""
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+            iface.call_notify.side_effect = [RuntimeError("daemon restarts"), 7]
+            notifier = DbusNotifier()
+            cb = MagicMock()
+            await notifier.on_action(7, cb)
+            with pytest.raises(RuntimeError):
+                await notifier.notify("Update", replaces_id=7)
+            notifier._handle_action(7, "allow")
+            cb.assert_called_once_with("allow")
+            await notifier.notify("Update", replaces_id=7)
+            notifier._handle_action(7, "deny")
+            cb.assert_called_once()
+
     async def test_handle_action_ignores_unknown_id(self, mock_bus: MagicMock):
         with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
             notifier = DbusNotifier()

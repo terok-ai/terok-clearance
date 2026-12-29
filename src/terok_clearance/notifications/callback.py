@@ -29,8 +29,8 @@ class Notification:
 
     The identity fields (``container_id``, ``container_name``,
     ``project``, ``task_id``, ``task_name``) are presentation-layer
-    context the subscriber's ``identity_resolver`` produced — empty
-    strings when unresolved.  The desktop
+    context that the subscriber reads from the event's dossier — empty
+    strings when it names none.  The desktop
     [`DbusNotifier`][terok_clearance.notifications.desktop.DbusNotifier]
     discards all of them; the TUI uses the task triple to render a
     Task column for terok-managed containers and falls back to the
@@ -40,6 +40,9 @@ class Notification:
     short id the events carry, so it is what a mute call takes.  The
     others are labels: ``container_name`` falls back to the dossier's
     ``name``, which under terok is the task name.
+
+    ``state`` is set for an approval: ``pending``, ``applying``, ``unknown``,
+    ``allowed`` or ``denied``.  It is empty for every other notification.
     """
 
     nid: int
@@ -53,6 +56,7 @@ class Notification:
     project: str = ""
     task_id: str = ""
     task_name: str = ""
+    state: str = ""
 
 
 class CallbackNotifier:
@@ -62,6 +66,7 @@ class CallbackNotifier:
         on_notify: Called for every ``notify()`` with a [`Notification`][terok_clearance.notifications.callback.Notification].
             Receives new notifications (``replaces_id == 0``) and in-place
             updates (``replaces_id > 0``, e.g. verdict results).
+        on_close: Called with the notification ID when a tracked prompt closes.
         on_container_started: Called for every ``ContainerStarted`` signal
             with the short container ID.  Optional — consumers that don't
             care about container lifecycle skip the parameter.
@@ -81,6 +86,7 @@ class CallbackNotifier:
         self,
         on_notify: Callable[[Notification], None] | None = None,
         *,
+        on_close: Callable[[int], None] | None = None,
         on_container_started: Callable[[str], None] | None = None,
         on_container_exited: Callable[[str, str], None] | None = None,
         on_shield_up: Callable[[str], None] | None = None,
@@ -89,6 +95,7 @@ class CallbackNotifier:
     ) -> None:
         """Bind optional notify and lifecycle callbacks."""
         self._on_notify = on_notify
+        self._on_close = on_close
         self._on_container_started = on_container_started
         self._on_container_exited = on_container_exited
         self._on_shield_up = on_shield_up
@@ -112,10 +119,13 @@ class CallbackNotifier:
         project: str = "",
         task_id: str = "",
         task_name: str = "",
+        state: str = "",
     ) -> int:
         """Record the notification and invoke the ``on_notify`` hook.
 
         Returns a monotonically increasing ID, or *replaces_id* for updates.
+        The action of a notification that is replaced ends only once the hook
+        has taken the update.
         """
         nid = replaces_id if replaces_id else self._next_id
         if not replaces_id:
@@ -132,9 +142,11 @@ class CallbackNotifier:
             project=project,
             task_id=task_id,
             task_name=task_name,
+            state=state,
         )
         if self._on_notify:
             self._on_notify(notification)
+        self._callbacks.pop(nid, None)
         return nid
 
     async def on_action(
@@ -146,19 +158,21 @@ class CallbackNotifier:
         self._callbacks[notification_id] = callback
 
     async def close(self, notification_id: int) -> None:
-        """Remove the callback for a closed notification."""
+        """Retire a notification's action and tell the consumer to remove its view."""
         self._callbacks.pop(notification_id, None)
+        if self._on_close:
+            self._on_close(notification_id)
 
     async def disconnect(self) -> None:
         """Release all stored callbacks."""
         self._callbacks.clear()
 
     def invoke_action(self, notification_id: int, action_key: str) -> None:
-        """Invoke the stored callback for a user verdict.
+        """Pass on what the user chose, once; a notification without actions ignores it.
 
         This is the entry point for consumers that handle user input
-        (Allow/Deny) and need to route the decision back through
-        ``EventSubscriber`` to the D-Bus ``Verdict``/``Resolve`` method.
+        (Allow/Deny).  The presenter that posted the notification sends the
+        decision on.
         """
         if cb := self._callbacks.pop(notification_id, None):
             cb(action_key)
