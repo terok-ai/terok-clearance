@@ -27,6 +27,10 @@ from terok_clearance.notifications.protocol import Notifier
 _log = logging.getLogger(__name__)
 
 
+class DesktopUnavailable(RuntimeError):
+    """There is no desktop that could show a notification."""
+
+
 class NullNotifier:
     """Silent fallback that satisfies the ``Notifier`` protocol.
 
@@ -52,21 +56,34 @@ class NullNotifier:
         """Accept and discard a teardown request."""
 
 
-async def create_notifier(app_name: str = "terok", app_icon: str = "") -> Notifier:
+async def create_notifier(
+    app_name: str = "terok", app_icon: str = "", *, required: bool = False
+) -> Notifier:
     """Return a connected ``DbusNotifier``, or a ``NullNotifier`` on failure.
 
     Args:
         app_name: Application name sent with every notification.
         app_icon: Icon name or ``file:///`` URI for the notifications that name
             no icon of their own.  Empty means the terok logo.
+        required: Raise instead of falling back, for an application that is
+            of no use without a desktop.  A session bus without a
+            notification service is no desktop either.
 
     Returns:
         A ``Notifier``-compatible instance.
+
+    Raises:
+        DesktopUnavailable: Nothing can show a notification, and *required* is set.
     """
     notifier = DbusNotifier(app_name, app_icon)
     try:
         await notifier.connect()
+        if required:
+            await notifier.check_service()
     except (OSError, DBusFastError, ValueError) as exc:
+        if required:
+            await notifier.disconnect()
+            raise DesktopUnavailable(f"no desktop notification service: {exc}") from exc
         _log.debug("D-Bus session bus unavailable, falling back to NullNotifier: %s", exc)
         return NullNotifier()
     return notifier

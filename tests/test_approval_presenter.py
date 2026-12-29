@@ -559,3 +559,90 @@ async def test_close_does_not_wait_for_a_desktop_that_hangs(bench: Bench) -> Non
     async with asyncio.timeout(1.5):
         await bench.presenter.close()
     await settled()
+
+
+async def test_an_unconfirmed_decision_can_outlive_the_presenter(bench: Bench) -> None:
+    """Only what the operator still has to know is left, and it has no buttons."""
+    bench.decisions.outcome = DecisionOutcome(False, "no answer")
+    await bench.show(PENDING, OTHER)
+    bench.screen.clicks[1]("allow")
+    await settled()
+    await bench.presenter.close(leave_unknown=True)
+    assert bench.screen.only["summary"] == "Allow not confirmed: First"
+    assert not bench.screen.only["actions"]
+
+
+async def test_close_takes_an_unconfirmed_decision_away_by_default(bench: Bench) -> None:
+    """A presenter whose source has ended leaves nothing behind."""
+    await bench.show(_decided(ApprovalState.UNKNOWN))
+    await bench.presenter.close()
+    assert not bench.screen.shown
+
+
+# ── many questions ────────────────────────────────────────────────────
+
+
+MANY = [ApprovalRequest(f"request-{n}", f"No. {n}", f"revision-{n}") for n in range(1, 7)]
+
+
+@pytest.fixture
+async def crowd() -> AsyncIterator[Bench]:
+    """A bench that asks two questions at a time."""
+    screen, decisions = Screen(), Decisions()
+    options = {"max_questions": 2, "more_hint": "To see them all: list"}
+    bench = Bench(screen, decisions, _presenter(screen, decisions, **options))
+    yield bench
+    await bench.presenter.close()
+
+
+def _summaries(bench: Bench) -> list[str]:
+    """What is on the screen, the oldest first."""
+    return [shown["summary"] for _, shown in sorted(bench.screen.shown.items())]
+
+
+HINT = "More requests are waiting"
+
+
+async def test_only_a_few_questions_are_asked_at_a_time(crowd: Bench) -> None:
+    """The oldest come first, and one notification says that there are more."""
+    await crowd.show(*MANY[:2])
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+    await crowd.show(*MANY)
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2", HINT]
+    assert crowd.screen.shown[3]["body"] == "To see them all: list"
+
+
+async def test_an_answer_makes_room_for_the_next_question(crowd: Bench) -> None:
+    """The next question does not wait for the outcome, and the hint goes with the last one."""
+    crowd.decisions.answers.clear()
+    await crowd.show(*MANY[:4])
+    crowd.screen.clicks[1]("allow")
+    await eventually(lambda: "Pending: No. 3" in _summaries(crowd))
+    assert _summaries(crowd) == ["Allowing: No. 1", "Pending: No. 2", HINT, "Pending: No. 3"]
+    crowd.screen.clicks[2]("deny")
+    await eventually(lambda: HINT not in _summaries(crowd))
+    assert _summaries(crowd)[-1] == "Pending: No. 4"
+
+
+async def test_a_question_on_the_screen_stays_there(crowd: Bench) -> None:
+    """A refused decision asks again, although its place was taken."""
+    crowd.decisions.outcome = ApprovalRefused("busy")
+    await crowd.show(*MANY[:3])
+    crowd.screen.clicks[1]("allow")
+    await settled()
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2", "Pending: No. 3"]
+
+
+async def test_a_question_that_was_never_asked_ends_silently(crowd: Bench) -> None:
+    """Decisions made elsewhere on waiting questions do not fill the screen."""
+    await crowd.show(*MANY)
+    decided = [replace(r, state=ApprovalState.APPLIED, action="deny") for r in MANY[2:]]
+    await crowd.show(*MANY[:2], *decided)
+    assert _summaries(crowd) == ["Pending: No. 1", "Pending: No. 2"]
+
+
+async def test_close_takes_the_hint_away(crowd: Bench) -> None:
+    """The hint does not outlive the questions."""
+    await crowd.show(*MANY)
+    await crowd.presenter.close()
+    assert not crowd.screen.shown

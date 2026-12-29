@@ -90,6 +90,11 @@ class _Row[T]:
         """The approval as it is to be shown, or ``None`` when it is over."""
         return self.own or self.source
 
+    @property
+    def asks(self) -> bool:
+        """Whether the approval waits for an answer."""
+        return self.request is not None and self.request.state is ApprovalState.PENDING
+
     def settle(self) -> None:
         """Forget the own decision once the source has a later word on it.
 
@@ -133,6 +138,8 @@ class ApprovalPresenter[T]:
         describe: Callable[[T], ApprovalPrompt],
         decide: Callable[[ApprovalRequest[T], VerdictAction], Awaitable[DecisionOutcome]],
         notify_applied: bool = True,
+        max_questions: int | None = None,
+        more_hint: str = "",
     ) -> None:
         """Bind the presenter to its notifier, which stays the caller's to disconnect.
 
@@ -144,15 +151,22 @@ class ApprovalPresenter[T]:
                 decision had no effect.  After any other error the outcome is
                 shown as not confirmed.
             notify_applied: Whether a confirmed decision is shown as well.
+            max_questions: How many approvals ask for an answer at a time.  The
+                others wait, the oldest first, and one notification says so.
+            more_hint: The text of that notification, like how to list them all.
         """
         self._notifier = notifier
         self._describe = describe
         self._decide = decide
         self._notify_applied = notify_applied
+        self._max_questions = max_questions
+        self._more_hint = more_hint
+        self._more_id = 0
         self._rows: dict[str, _Row[T]] = {}
         self._available = True
         self._reason = ""
         self._closed = False
+        self._leave_unknown = False
         self._changed = False
         self._rendering: asyncio.Task[None] | None = None
         self._decisions: set[asyncio.Task[None]] = set()
@@ -172,16 +186,23 @@ class ApprovalPresenter[T]:
         for request_id, row in tuple(self._rows.items()):
             row.source = listed.pop(request_id, None)
             row.settle()
-            if row.request is None and row.shown is None:
+            if row.shown is None and (
+                row.request is None or row.request.state is ApprovalState.APPLIED
+            ):
                 del self._rows[request_id]
         for request_id, request in listed.items():
             if request.state is not ApprovalState.APPLIED:
                 self._rows[request_id] = _Row(request)
         self._render_soon()
 
-    async def close(self) -> None:
-        """Take every notification off the screen, and drop the decisions that are on their way."""
-        self._closed = True
+    async def close(self, *, leave_unknown: bool = False) -> None:
+        """Take every notification off the screen, and drop the decisions that are on their way.
+
+        With *leave_unknown*, a decision without a confirmation stays on the
+        screen until the user closes it.  It has no buttons, so it needs no
+        process behind it.
+        """
+        self._closed, self._leave_unknown = True, leave_unknown
         for decision in self._decisions:
             decision.cancel()
         rendering = self._render_soon()
@@ -201,11 +222,35 @@ class ApprovalPresenter[T]:
         """Update each notification that says something else than its row, until none does."""
         while self._changed:
             self._changed = False
+            waiting = False
             for request_id, row in tuple(self._rows.items()):
+                if self._has_to_wait(row):
+                    waiting = True
+                    continue
                 try:
                     await self._show(row)
                 except Exception:
                     _log.exception("cannot show approval %s", request_id)
+            try:
+                await self._show_more(waiting)
+            except Exception:
+                _log.exception("cannot show that more approvals are waiting")
+
+    def _has_to_wait(self, row: _Row[T]) -> bool:
+        """Whether the question of *row* is new, and there are enough on the screen."""
+        if self._max_questions is None or self._closed or row.shown or not row.asks:
+            return False
+        return sum(bool(r.shown) and r.asks for r in self._rows.values()) >= self._max_questions
+
+    async def _show_more(self, waiting: bool) -> None:
+        """Say once that approvals are *waiting*, for as long as they do."""
+        if waiting and not self._more_id:
+            self._more_id = await self._notifier.notify(
+                "More requests are waiting", self._more_hint, timeout_ms=0
+            )
+        elif self._more_id and not waiting:
+            notification_id, self._more_id = self._more_id, 0
+            await self._notifier.close(notification_id)
 
     async def _show(self, row: _Row[T]) -> None:
         """Send, replace or close the notification of one row.
@@ -213,7 +258,11 @@ class ApprovalPresenter[T]:
         A new revision is sent even when it reads the same, because a button
         decides only the revision it was shown for.
         """
-        request = None if self._closed else row.request
+        request = row.request
+        if self._closed and not (
+            self._leave_unknown and request and request.state is ApprovalState.UNKNOWN
+        ):
+            request = None
         if request is None or (request.state is ApprovalState.APPLIED and not self._notify_applied):
             if row.shown is not None and row.notification_id:
                 await self._notifier.close(row.notification_id)

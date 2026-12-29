@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from dbus_fast.errors import DBusError
 
 from terok_clearance.notifications.desktop import DbusNotifier
-from terok_clearance.notifications.factory import create_notifier
+from terok_clearance.notifications.factory import DesktopUnavailable, create_notifier
 
 
 @pytest.fixture(autouse=True)
@@ -490,3 +491,35 @@ class TestDispatchSignal:
             await notifier.on_action(21, cb)
             notifier._dispatch_signal(_signal_msg("ActionInvoked", [21, "allow"]))
             cb.assert_not_called()
+
+
+class TestRequiredDesktop:
+    """An application that is of no use without a desktop hears that there is none."""
+
+    async def test_no_session_bus(self, mock_bus: MagicMock) -> None:
+        """The silent fallback is not for everybody."""
+        mock_bus.connect.side_effect = OSError("no such socket")
+        with (
+            patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus),
+            pytest.raises(DesktopUnavailable, match="no such socket"),
+        ):
+            await create_notifier(required=True)
+
+    async def test_a_bus_without_a_notification_service(self, mock_bus: MagicMock) -> None:
+        """The connection does not stay open, and the default does not ask."""
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(
+            side_effect=DBusError("org.freedesktop.DBus.Error.ServiceUnknown", "not provided")
+        )
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            assert isinstance(await create_notifier(), DbusNotifier)
+            with pytest.raises(DesktopUnavailable, match="not provided"):
+                await create_notifier(required=True)
+        mock_bus.disconnect.assert_called_once_with()
+
+    async def test_a_desktop(self, mock_bus: MagicMock) -> None:
+        """A service that answers is all it takes."""
+        iface = mock_bus.get_proxy_object.return_value.get_interface.return_value
+        iface.call_get_server_information = AsyncMock(return_value=["shell", "", "", "1.2"])
+        with patch("terok_clearance.notifications.desktop.MessageBus", return_value=mock_bus):
+            assert isinstance(await create_notifier(required=True), DbusNotifier)

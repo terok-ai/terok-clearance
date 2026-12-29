@@ -103,6 +103,13 @@ async for snapshot in inbox.watch():
     presenter.update(snapshot)
 ```
 
+An application that is of no use without a desktop passes `required=True` to
+`create_notifier()`, which then raises `DesktopUnavailable`.  With
+`max_questions`, the presenter asks only a few questions at a time, and
+`more_hint` says how to see the others.  An application that ends on its own
+calls `close(leave_unknown=True)`: the notification of an unconfirmed decision
+then stays until the user closes it.
+
 The inbox runs `apply` at most once for each request, so `apply` has to say
 what it knows:
 

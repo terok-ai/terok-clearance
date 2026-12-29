@@ -79,6 +79,12 @@ _NOTIFICATIONS_INTROSPECTION_XML = """\
       <arg type="i" name="expire_timeout" direction="in"/>
       <arg type="u" name="id" direction="out"/>
     </method>
+    <method name="GetServerInformation">
+      <arg type="s" name="name" direction="out"/>
+      <arg type="s" name="vendor" direction="out"/>
+      <arg type="s" name="version" direction="out"/>
+      <arg type="s" name="spec_version" direction="out"/>
+    </method>
     <method name="CloseNotification">
       <arg type="u" name="id" direction="in"/>
     </method>
@@ -320,6 +326,11 @@ class DbusNotifier:
                 "DbusNotifier connected as %r — ActionInvoked / NotificationClosed subscribed",
                 self._app_name,
             )
+
+    async def check_service(self) -> None:
+        """Raise unless a notification service answers.  The bus starts it if it can."""
+        await self.connect()
+        await cast(_Connection, self._conn).interface.call_get_server_information()
 
     async def _add_signal_match(self, bus: MessageBus) -> None:
         """Register our signal match rule with the bus daemon.
