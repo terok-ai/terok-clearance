@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.9.0 — Babel
+
+- **Breaking:** the hub keeps one approval for each blocked destination and sends every client the complete present state. On the varlink interface, `WatchApprovals` and `Decide(revision, action)` replace `Verdict`, and `Subscribe` no longer carries blocks and verdicts. In Python, `ClearanceClient.decide` replaces `verdict`, and `VerdictClient.apply` returns a `DecisionOutcome` and raises `ApprovalRefused` ([#301](https://github.com/terok-ai/terok-clearance/pull/301)).
+- **Breaking:** a notifier needs the method `on_dismiss()`, and its `notify()` takes `state`. `Notifier` is now public, for type hints ([#301](https://github.com/terok-ai/terok-clearance/pull/301), [#305](https://github.com/terok-ai/terok-clearance/pull/305)).
+- All UIs show the same questions, and the first answer counts. A UI that connects late has missed nothing ([#301](https://github.com/terok-ai/terok-clearance/pull/301)).
+- An answer shows as *Allowed* or *Denied* only when the shield confirmed it. A refused answer opens the question again with the reason, and an answer with an unknown result shows as *not confirmed* ([#301](https://github.com/terok-ai/terok-clearance/pull/301)).
+- `ApprovalInbox` and `ApprovalPresenter` bring the same questions to an application that has no shield and no hub ([#301](https://github.com/terok-ai/terok-clearance/pull/301)). Such an application can use its own icon ([#303](https://github.com/terok-ai/terok-clearance/pull/303)), require a desktop, limit the number of open questions, and leave an unconfirmed answer on the screen when it ends ([#305](https://github.com/terok-ai/terok-clearance/pull/305)).
+- On GNOME, the notifier no longer logs the notifications of other applications as spoofing ([#304](https://github.com/terok-ai/terok-clearance/pull/304)).
+
+A container keeps the hub that it was started with, and the new client follows an older hub. An older UI sees no questions of a new hub: restart an open TUI after the upgrade.
+
+**Full Changelog**: https://github.com/terok-ai/terok-clearance/compare/v0.8.3...v0.9.0
+
 ## v0.8.3 — Twenty-Six Hours
 
 ## What's Changed
